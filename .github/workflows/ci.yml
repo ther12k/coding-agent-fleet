@@ -1,0 +1,57 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: coding-agent-fleet-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.22.3'
+      - name: Install locked dependencies
+        run: npx --yes bun@1.4.5 install --frozen-lockfile
+      - name: Run unit and API tests
+        run: npx --yes bun@1.4.5 run test
+      - name: Build React console
+        run: npx --yes bun@1.4.5 run build
+      - name: Run end-to-end test (broker + worker pollers)
+        env:
+          BUN: npx --yes bun@1.4.5
+        run: bash tests/e2e-local.sh
+      - name: Smoke-test broker lifecycle (submit, lease, cancel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUN="npx --yes bun@1.4.5"
+          $BUN -e 'const c=crypto.randomUUID(), w=crypto.randomUUID(); await Bun.write("tokens.json", JSON.stringify({[c]:{workerId:"console",submit:["demo.health.read.v1"],work:[]},[w]:{workerId:"worker-a",submit:[],work:["demo.health.read.v1"]}},null,2)); await Bun.write(process.env.RUNNER_TEMP + "/console-token", c); await Bun.write(process.env.RUNNER_TEMP + "/worker-token", w)'
+          chmod 600 tokens.json
+          CONSOLE_TOKEN=$(cat "$RUNNER_TEMP/console-token")
+          WORKER_TOKEN=$(cat "$RUNNER_TEMP/worker-token")
+          mkdir -p data
+          BROKER_DB=./data/broker.db BROKER_TOKENS_FILE=./tokens.json BROKER_PORT=3000 $BUN run src/index.ts >"$RUNNER_TEMP/broker.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            if curl --fail --silent http://127.0.0.1:3000/healthz | grep -q '"ok":true'; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:3000/healthz | grep -q '"ok":true' || { cat "$RUNNER_TEMP/broker.log"; exit 1; }
+          curl --fail --silent http://127.0.0.1:3000/ | grep -q 'Pi Fleet Console' || { echo 'console did not render'; exit 1; }
+          JOB=$(curl --fail --silent -X POST -H "Authorization: Bearer $CONSOLE_TOKEN" -H 'Content-Type: application/json' -d '{"capability":"demo.health.read.v1","targetAlias":"worker-a","payload":{}}' http://127.0.0.1:3000/v1/jobs)
+          ID=$(echo "$JOB" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).job.id))')
+          test -n "$ID" || { echo 'no job id'; exit 1; }
+          curl --fail --silent -X POST -H "Authorization: Bearer $WORKER_TOKEN" -H 'Content-Type: application/json' -d '{"workerId":"worker-a","capabilities":["demo.health.read.v1"]}' http://127.0.0.1:3000/v1/workers/lease | grep -q '"status":"leased"' || { echo 'lease failed'; exit 1; }
+          curl --fail --silent -X POST -H "Authorization: Bearer $CONSOLE_TOKEN" "http://127.0.0.1:3000/v1/jobs/$ID/cancel" | grep -q '"status":"cancelled"' || { echo 'cancel failed'; exit 1; }
