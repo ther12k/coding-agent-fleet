@@ -6,7 +6,6 @@ short.
 
 ## To Do
 
-- [ ] Deploy the broker to ther12k (Docker compose is in the repo: `compose.yaml`)
 - [ ] Connect the 3 real Pi workers — laptop, Oracle/server, Muse VM — with real
   tokens and capability manifests
 - [ ] Real laptop-only adapters (work only the laptop Pi can do, credentials stay
@@ -18,7 +17,8 @@ short.
 
 ## In Progress
 
-- (empty — pick the next item from To Do)
+- [ ] Connect the 3 real Pi workers — tokens issued (laptop-pi, server-pi,
+  muse-vm-pi), broker lists them; worker pollers not yet running
 
 ## Blocked
 
@@ -42,3 +42,7 @@ short.
 - [x] CI running on GitHub — `.github/workflows/ci.yml` on `main`; first run
   passed all steps: install, 17 tests, build, E2E (17/17), smoke test
   (`06b49f9`)
+- [x] Broker deployed to ther12k — Podman container `fleet-broker`, Quadlet
+  service, 127.0.0.1:3010, healthz/console/kanban.md 200, live smoke test
+  (submit → lease → cancel) passed; tokens issued for 3 workers
+  (`57609a2` + deploy 2026-12-08)
