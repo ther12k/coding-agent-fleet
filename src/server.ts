@@ -69,6 +69,12 @@ export function createServer(options: ServerOptions) {
       if (req.method === "GET" && ["/", "/app.js", "/style.css"].includes(path)) {
         return new Response(Bun.file(new URL(`../console/${path === "/" ? "index.html" : path.slice(1)}`, import.meta.url)), { headers: { "content-type": path === "/" ? "text/html; charset=utf-8" : path.endsWith(".js") ? "text/javascript" : "text/css" } });
       }
+
+      // The project board is the repo's KANBAN.md, served as-is (public repo
+      // content) so the console renders it without a second copy.
+      if (req.method === "GET" && path === "/kanban.md") {
+        return new Response(Bun.file(new URL("../KANBAN.md", import.meta.url)), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+      }
       const token = authenticate(req);
       if (!token) return json(401, UNAUTHORISED);
 

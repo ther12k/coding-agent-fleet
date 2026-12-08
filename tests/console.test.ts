@@ -19,5 +19,8 @@ test('console reads real worker scope and contact after poll',async()=>{
     const after=await (await fetch(s.url+'/v1/fleet',{headers})).json();
     expect(typeof after.workers[0].lastSeen).toBe('number');
     expect((await fetch(s.url+'/')).status).toBe(200);
+    const kanban = await fetch(s.url+'/kanban.md');
+    expect(kanban.status).toBe(200);
+    expect(await kanban.text()).toContain('## To Do');
   } finally {s.stop()}
 });
