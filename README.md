@@ -84,6 +84,8 @@ Open http://127.0.0.1:5173. Vite proxies `/v1` to the broker on port 3000 (overr
 
 Run `bun run build` before `bun test` (the console API test checks the static entry point). The broker source and original broker tests are unchanged from the preceding combined project. The UI is React + TypeScript, with Vite transpilation; no separate TypeScript type-check is configured because React declaration packages are outside the requested dependency list.
 
+End-to-end, against a real broker and two real worker pollers: `bash tests/e2e-local.sh` (17 checks: full submit → lease → heartbeat → complete lifecycle, capability routing, generation fencing, lease expiry + re-lease, console and auth). It needs `bun`, `node`, and `curl`, and cleans up after itself.
+
 Build verification limitation: Bun was unavailable and npm registry DNS resolution failed in the packaging environment. Generated assets and a dependency lockfile are therefore not included; run `bun install` and `bun run build` locally before starting the combined app. Browser and integration tests have not been run for this revision.
 
 ## Elysia 2 and Docker-first setup
