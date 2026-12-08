@@ -47,3 +47,6 @@ short.
   service, 127.0.0.1:3010, healthz/console/kanban.md 200, live smoke test
   (submit → lease → cancel) passed; tokens issued for 3 workers
   (`57609a2` + deploy 2026-12-08)
+- [x] Console restyled to the Space kanban look — dark zinc theme, status
+  pills, live worker dots, relative last-seen, connect notice; 17 tests pass
+  (2026-12-09)
