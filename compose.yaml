@@ -1,0 +1,28 @@
+services:
+  broker:
+    build: .
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      BROKER_HOST: 0.0.0.0
+      BROKER_PORT: "3000"
+      BROKER_DB: /data/broker.db
+      BROKER_TOKENS_FILE: /run/secrets/fleet_tokens
+    secrets:
+      - fleet_tokens
+    volumes:
+      - fleet-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bun", "-e", "let r=await fetch('http://127.0.0.1:3000/healthz'); process.exit(r.ok?0:1)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+secrets:
+  fleet_tokens:
+    file: ./tokens.json
+volumes:
+  fleet-data:

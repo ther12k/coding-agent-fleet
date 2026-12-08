@@ -1,0 +1,10 @@
+# Disposable integration and build check; no production tokens or volumes.
+services:
+  verify:
+    image: oven/bun:1.2
+    working_dir: /workspace
+    volumes:
+      - ./:/workspace:ro
+    tmpfs:
+      - /tmp
+    command: ["sh", "-c", "cp -a /workspace/. /tmp/source && cd /tmp/source && bun install && bun run build && bun test"]

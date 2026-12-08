@@ -1,0 +1,11 @@
+.git
+node_modules
+console
+*.zip
+.env*
+tokens.json
+data
+coverage
+*.db
+*.db-*
+.DS_Store

@@ -43,9 +43,11 @@ Early prototype. The broker, capability manifests, tokens, and console are being
 
 ## Run the combined prototype
 
-Install Bun 1.2 or newer. No npm dependencies are required. From the project root:
+Install Bun 1.2 or newer. From the project root, install dependencies and build the React console:
 
 ```sh
+bun install
+bun run build
 mkdir -p data
 bun -e 'const c=crypto.randomUUID(), w=crypto.randomUUID(); await Bun.write("tokens.json", JSON.stringify({[c]:{workerId:"console",submit:["demo.health.read.v1"],work:[]},[w]:{workerId:"worker-a",submit:[],work:["demo.health.read.v1"]}},null,2))'
 chmod 600 tokens.json
@@ -64,4 +66,68 @@ The console uses the existing authenticated submit/list/cancel API. Workers, not
 
 Keep the broker private. Do not expose the prototype to the public internet; use a trusted private network and encrypted transport for remote access. The internal trust domain must have no token, no broker URL and no network access to the broker. Token configuration is the actual allowlist; the additional internal-name rejection is only a guardrail, not a substitute for network isolation. The console token must have an empty work list. Existing broker API permits authenticated users to list jobs; do not mix mutually untrusted users or sensitive payloads in this prototype.
 
-Run `bun test` for the original broker tests and the added console API tests. The supplied broker core and worker poller are unchanged. The UI uses plain HTML/CSS/JS served by Bun, without React or Vite. The Arena preview was not available as inspectable rendered content during implementation, so this is a reconstruction from the requested design features, not a pixel-identical port. Bun was unavailable in the build environment; browser and Bun integration tests remain to be run locally.
+## Development and build
+
+After creating the local token file as above, run the broker and Vite in separate terminals:
+
+```sh
+BROKER_TOKENS_FILE=./tokens.json bun run dev:broker
+```
+
+```sh
+bun run dev
+```
+
+Open http://127.0.0.1:5173. Vite proxies `/v1` to the broker on port 3000 (override with `BROKER_DEV_URL`). For same-port production use `bun run build` then `bun run start` with the token environment configured as above. Vite emits `console/index.html`, `console/app.js`, and `console/style.css`, matching the existing broker static routes without changing `src/`. No separate production frontend server is needed.
+
+Run `bun run build` before `bun test` (the console API test checks the static entry point). The broker source and original broker tests are unchanged from the preceding combined project. The UI is React + TypeScript, with Vite transpilation; no separate TypeScript type-check is configured because React declaration packages are outside the requested dependency list.
+
+Build verification limitation: Bun was unavailable and npm registry DNS resolution failed in the packaging environment. Generated assets and a dependency lockfile are therefore not included; run `bun install` and `bun run build` locally before starting the combined app. Browser and integration tests have not been run for this revision.
+
+## Elysia 2 and Docker-first setup
+
+This revision migrates only the **HTTP adapter** in `src/server.ts` to **Elysia 2**. `src/broker.ts`, `src/types.ts`, `src/worker.ts`, and `tests/broker.test.ts` retain their original queue, claim, lease, fencing and test semantics. The API is still `/healthz`, `/v1/fleet`, `/v1/jobs`, `/v1/jobs/:id`, `/v1/jobs/:id/{cancel,heartbeat,complete}` and `/v1/workers/lease`. The frontend is React + TypeScript, built by Vite into `console/` and served by Elysia on the broker port.
+
+**Native development:**
+
+```sh
+bun install
+bun run build
+bun test
+# Generate tokens.json as described above (never commit it).
+BROKER_TOKENS_FILE=./tokens.json bun run start
+```
+
+For hot reload, run `BROKER_TOKENS_FILE=./tokens.json bun run dev:broker` and `bun run dev` in separate terminals. The Vite dev URL is `http://127.0.0.1:5173`, with a `/v1` proxy to port 3000.
+
+**Docker-first local run:** Create `tokens.json` (using the command above), then:
+
+```sh
+docker compose up --build -d
+docker compose logs -f broker
+docker compose down  # retains the named data volume
+```
+
+The server is bound to host loopback; browser: `http://127.0.0.1:3000`. Compose injects tokens as a file secret; SQLite resides in a persistent named volume. No tokens or secrets are placed in the image. Do not expose this HTTP prototype on a public network. For remote use, require a private tunnel with TLS and an explicit allowlist.
+
+**Isolated verification:**
+
+```sh
+docker compose -f compose.verify.yaml -p pi-fleet-verify run --rm verify
+docker compose -f compose.verify.yaml -p pi-fleet-verify down
+```
+
+The verify service uses an ephemeral filesystem and does not connect to the running fleet. For a reproducible production container build, generate and commit `bun.lock` with an approved Bun install, then change both Docker install steps to `bun install --frozen-lockfile` and include the lockfile in the Docker build context. Until then, Docker installs resolve the declared package version ranges and are not deterministic. The ZIP was created in an environment where Bun and package-registry access were unavailable, so no dependency lock or built `console/` bundle is included. Run the commands above before calling this production-ready.
+
+**Source alignment:** This layout follows the Docker-first Bun/Elysia/Vite/React/TypeScript recommendation in [agentic-development-kit / initialize-project](https://github.com/ther12k/agentic-development-kit/tree/main/plugins/agentic-development/skills/initialize-project). The kit's general PostgreSQL recommendation is intentionally *not* adopted: SQLite is the already-established durable store for this single-broker prototype and changing it would risk atomic-claim semantics. The full initialize-project governance/delivery gates and CI security audits are not claimed as complete.
+
+
+**Docker development (Bun does not need to be installed on the host):**
+
+```sh
+docker compose -f compose.dev.yaml up --build
+# Open http://127.0.0.1:5173
+docker compose -f compose.dev.yaml down
+```
+
+The dev Compose file runs separate Elysia and Vite processes on the private Compose network; `/v1` is proxied through Vite. This environment is separate from the production named volume.

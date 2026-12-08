@@ -1,1 +1,29 @@
-{"description":"Thin broker for a fleet of equal coding agents: durable job queue, atomic claims, leases, capability routing.","engines":{"bun":">=1.2"},"name":"coding-agent-fleet","private":true,"scripts":{"dev":"bun --watch run src/index.ts","start":"bun run src/index.ts","test":"bun test","worker":"bun run src/worker.ts"},"type":"module","version":"0.1.0"}
+{
+  "description": "Thin broker for a fleet of equal coding agents: durable job queue, atomic claims, leases, capability routing.",
+  "engines": {
+    "bun": ">=1.2"
+  },
+  "name": "coding-agent-fleet",
+  "private": true,
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "start": "bun run src/index.ts",
+    "test": "bun test",
+    "worker": "bun run src/worker.ts",
+    "dev:broker": "bun --watch run src/index.ts",
+    "build": "vite build",
+    "check": "bun run build && bun test"
+  },
+  "type": "module",
+  "version": "0.1.0",
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "elysia": "2.0.0-rc.7"
+  },
+  "devDependencies": {
+    "vite": "^6.4.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,6 +1,7 @@
 // HTTP layer for the thin broker. Thin by design: it authenticates, validates
 // sizes and shapes, and delegates every decision to the Broker class.
 
+import { Elysia } from "elysia";
 import { Broker, isBrokerError } from "./broker";
 import { loadTokenStore, type TokenStore } from "./tokens";
 import { MAX_BODY_BYTES, type WorkerToken } from "./types";
@@ -57,10 +58,7 @@ export function createServer(options: ServerOptions) {
   }
 
   const seen = new Map<string, number>();
-  const server = Bun.serve({
-    port,
-    hostname,
-    async fetch(req) {
+  async function dispatch(req: Request): Promise<Response> {
       const url = new URL(req.url);
       const path = url.pathname;
 
@@ -179,8 +177,17 @@ export function createServer(options: ServerOptions) {
       }
 
       return json(404, { error: "not_found", message: "unknown route" });
-    },
-  });
+  }
+
+  // Elysia 2 owns HTTP routing and the Bun listener. The existing request
+  // contract stays in dispatch, so queue/claim/lease behavior is unchanged.
+  // Explicit root + wildcard routes prevent an SPA fallback from intercepting API paths.
+  const app = new Elysia()
+    .all("/", ({ request }) => dispatch(request))
+    .all("/*", ({ request }) => dispatch(request))
+    .listen({ port, hostname });
+  const server = app.server;
+  if (!server) throw new Error("Elysia failed to start its listener");
 
   const sweepMs = options.sweepMs ?? 10_000;
   const timer = setInterval(() => {
@@ -197,7 +204,7 @@ export function createServer(options: ServerOptions) {
     url: `http://${hostname}:${server.port}`,
     stop() {
       clearInterval(timer);
-      server.stop();
+      app.stop();
       broker.close();
     },
   };
