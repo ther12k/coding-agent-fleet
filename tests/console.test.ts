@@ -22,5 +22,12 @@ test('console reads real worker scope and contact after poll',async()=>{
     const kanban = await fetch(s.url+'/kanban.md');
     expect(kanban.status).toBe(200);
     expect(await kanban.text()).toContain('## To Do');
+    // CORS for the Space fleet view, which reads this API from the browser.
+    const preflight = await fetch(s.url+'/v1/fleet', { method: 'OPTIONS', headers: { origin: 'https://example.test', 'access-control-request-method': 'GET', 'access-control-request-headers': 'authorization' } });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
+    expect(preflight.headers.get('access-control-allow-headers')).toContain('authorization');
+    const fleetRes = await fetch(s.url+'/v1/fleet', { headers });
+    expect(fleetRes.headers.get('access-control-allow-origin')).toBe('*');
   } finally {s.stop()}
 });

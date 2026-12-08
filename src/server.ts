@@ -17,10 +17,19 @@ export interface ServerOptions {
 
 const UNAUTHORISED = { error: "unauthorized" };
 
+// CORS: the Space fleet view reads this API from the user's browser, so the
+// API must answer preflights and label responses cross-origin. Token auth
+// stays the gate; origin is not a trust boundary here.
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-headers": "authorization, content-type",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+};
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...CORS_HEADERS },
   });
 }
 
@@ -62,18 +71,22 @@ export function createServer(options: ServerOptions) {
       const url = new URL(req.url);
       const path = url.pathname;
 
+      if (req.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: CORS_HEADERS });
+      }
+
       if (req.method === "GET" && path === "/healthz") {
         return json(200, { ok: true });
       }
 
       if (req.method === "GET" && ["/", "/app.js", "/style.css"].includes(path)) {
-        return new Response(Bun.file(new URL(`../console/${path === "/" ? "index.html" : path.slice(1)}`, import.meta.url)), { headers: { "content-type": path === "/" ? "text/html; charset=utf-8" : path.endsWith(".js") ? "text/javascript" : "text/css" } });
+        return new Response(Bun.file(new URL(`../console/${path === "/" ? "index.html" : path.slice(1)}`, import.meta.url)), { headers: { "content-type": path === "/" ? "text/html; charset=utf-8" : path.endsWith(".js") ? "text/javascript" : "text/css", ...CORS_HEADERS } });
       }
 
       // The project board is the repo's KANBAN.md, served as-is (public repo
       // content) so the console renders it without a second copy.
       if (req.method === "GET" && path === "/kanban.md") {
-        return new Response(Bun.file(new URL("../KANBAN.md", import.meta.url)), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+        return new Response(Bun.file(new URL("../KANBAN.md", import.meta.url)), { headers: { "content-type": "text/markdown; charset=utf-8", ...CORS_HEADERS } });
       }
       const token = authenticate(req);
       if (!token) return json(401, UNAUTHORISED);
