@@ -13,6 +13,7 @@ ENV NODE_ENV=production BROKER_HOST=0.0.0.0 BROKER_PORT=3000 BROKER_DB=/data/bro
 COPY package.json ./
 RUN bun install --production
 COPY src ./src
+COPY KANBAN.md ./
 RUN mkdir -p /data && chown bun:bun /data
 COPY --from=build /app/console ./console
 USER bun
