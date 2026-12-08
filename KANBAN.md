@@ -16,9 +16,10 @@ short.
 ## In Progress
 
 - [ ] Connect the 3 real Pi workers — tokens issued (laptop-pi, server-pi,
-  muse-vm-pi), broker lists them; laptop-pi files installed by local agent
-  (2026-12-08), awaiting first broker check-in — subdomain URL still to be
-  set; server-pi and muse-vm-pi pollers not yet running
+  muse-vm-pi, halotec-pi); server-pi LIVE on ther12k (systemd, test job
+  completed 2026-12-08); laptop-pi files installed by local agent, awaiting
+  first check-in; halotec-pi container running on halotec, awaiting subdomain
+  URL; muse-vm-pi poller not yet running
 
 ## Blocked
 
