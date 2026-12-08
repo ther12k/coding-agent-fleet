@@ -1,5 +1,7 @@
 # Coding Agent Fleet
 
+[![CI](https://github.com/ther12k/coding-agent-fleet/actions/workflows/ci.yml/badge.svg)](https://github.com/ther12k/coding-agent-fleet/actions/workflows/ci.yml)
+
 Lightweight multi-agent coordination for coding agents, with persistent job queues, atomic claims, leases, and a web console.
 
 ## Idea
