@@ -1,0 +1,1 @@
+{"description":"Thin broker for a fleet of equal coding agents: durable job queue, atomic claims, leases, capability routing.","engines":{"bun":">=1.2"},"name":"coding-agent-fleet","private":true,"scripts":{"dev":"bun --watch run src/index.ts","start":"bun run src/index.ts","test":"bun test","worker":"bun run src/worker.ts"},"type":"module","version":"0.1.0"}

@@ -1,0 +1,208 @@
+// HTTP layer for the thin broker. Thin by design: it authenticates, validates
+// sizes and shapes, and delegates every decision to the Broker class.
+
+import { Broker, isBrokerError } from "./broker";
+import { loadTokenStore, type TokenStore } from "./tokens";
+import { MAX_BODY_BYTES, type WorkerToken } from "./types";
+
+export interface ServerOptions {
+  broker: Broker;
+  tokens: TokenStore;
+  port?: number;
+  hostname?: string;
+  /** Reclaim overdue leases this often (ms). Default: 10_000. */
+  sweepMs?: number;
+}
+
+const UNAUTHORISED = { error: "unauthorized" };
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+async function readBody(req: Request): Promise<unknown | { error: string }> {
+  const text = await req.text();
+  if (text.length > MAX_BODY_BYTES) return { error: "body too large" };
+  if (!text) return {};
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return { error: "body is not valid JSON" };
+  }
+}
+
+function bearerToken(req: Request): string | null {
+  const header = req.headers.get("authorization");
+  if (!header || !header.startsWith("Bearer ")) return null;
+  return header.slice("Bearer ".length).trim();
+}
+
+/** Strip internal fields the API never exposes (none today — kept explicit). */
+function publicJob(job: Parameters<typeof json>[1]) {
+  return job;
+}
+
+export function createServer(options: ServerOptions) {
+  const { broker, tokens } = options;
+  const port = options.port ?? 3000;
+  const hostname = options.hostname ?? "127.0.0.1";
+
+  function authenticate(req: Request): WorkerToken | null {
+    const presented = bearerToken(req);
+    if (!presented) return null;
+    return tokens.lookup(presented);
+  }
+
+  const server = Bun.serve({
+    port,
+    hostname,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const path = url.pathname;
+
+      if (req.method === "GET" && path === "/healthz") {
+        return json(200, { ok: true });
+      }
+
+      const token = authenticate(req);
+      if (!token) return json(401, UNAUTHORISED);
+
+      // POST /v1/jobs — submit
+      if (req.method === "POST" && path === "/v1/jobs") {
+        const body = await readBody(req);
+        if (typeof body !== "object" || body === null || Array.isArray(body) || "error" in body) {
+          return json(400, { error: "invalid_body", message: "body must be a JSON object" });
+        }
+        const b = body as Record<string, unknown>;
+        if (typeof b.capability !== "string" || !token.submit.includes(b.capability)) {
+          // Generic denial: do not reveal whether the capability exists.
+          return json(403, { error: "forbidden", message: "token may not submit this capability" });
+        }
+        const result = broker.submit({
+          capability: b.capability,
+          targetAlias: b.targetAlias,
+          payload: b.payload,
+          idempotencyKey: b.idempotencyKey,
+          requester: token.workerId,
+        });
+        if (isBrokerError(result)) return json(result.status, { error: result.code, message: result.message });
+        return json(201, { job: publicJob(result) });
+      }
+
+      // GET /v1/jobs — list recent jobs (for the console / debugging)
+      if (req.method === "GET" && path === "/v1/jobs") {
+        const limit = Number(url.searchParams.get("limit") ?? "50");
+        return json(200, { jobs: broker.listJobs(Number.isFinite(limit) ? limit : 50) });
+      }
+
+      const jobMatch = path.match(/^\/v1\/jobs\/([^/]+)$/);
+      const actionMatch = path.match(/^\/v1\/jobs\/([^/]+)\/(cancel|heartbeat|complete)$/);
+
+      // GET /v1/jobs/{id}
+      if (req.method === "GET" && jobMatch) {
+        const job = broker.getJob(decodeURIComponent(jobMatch[1]));
+        if (!job) return json(404, { error: "not_found", message: "job not found" });
+        return json(200, { job: publicJob(job) });
+      }
+
+      // POST /v1/jobs/{id}/cancel
+      if (req.method === "POST" && actionMatch && actionMatch[2] === "cancel") {
+        const result = broker.cancel(decodeURIComponent(actionMatch[1]), token.workerId);
+        if (isBrokerError(result)) return json(result.status, { error: result.code, message: result.message });
+        return json(200, { job: publicJob(result) });
+      }
+
+      // POST /v1/jobs/{id}/heartbeat
+      if (req.method === "POST" && actionMatch && actionMatch[2] === "heartbeat") {
+        const body = await readBody(req);
+        if (typeof body !== "object" || body === null || Array.isArray(body) || "error" in body) {
+          return json(400, { error: "invalid_body", message: "body must be a JSON object" });
+        }
+        const b = body as Record<string, unknown>;
+        if (typeof b.generation !== "number") {
+          return json(400, { error: "invalid_body", message: "generation is required" });
+        }
+        const result = broker.heartbeat(decodeURIComponent(actionMatch[1]), token.workerId, b.generation);
+        if (isBrokerError(result)) return json(result.status, { error: result.code, message: result.message });
+        return json(200, { job: publicJob(result) });
+      }
+
+      // POST /v1/jobs/{id}/complete
+      if (req.method === "POST" && actionMatch && actionMatch[2] === "complete") {
+        const body = await readBody(req);
+        if (typeof body !== "object" || body === null || Array.isArray(body) || "error" in body) {
+          return json(400, { error: "invalid_body", message: "body must be a JSON object" });
+        }
+        const b = body as Record<string, unknown>;
+        if (typeof b.generation !== "number" || b.result === undefined) {
+          return json(400, { error: "invalid_body", message: "generation and result are required" });
+        }
+        const result = broker.complete(
+          decodeURIComponent(actionMatch[1]),
+          token.workerId,
+          b.generation,
+          b.result,
+        );
+        if (isBrokerError(result)) return json(result.status, { error: result.code, message: result.message });
+        return json(200, { job: publicJob(result) });
+      }
+
+      // POST /v1/workers/lease
+      if (req.method === "POST" && path === "/v1/workers/lease") {
+        const body = await readBody(req);
+        if (typeof body !== "object" || body === null || Array.isArray(body) || "error" in body) {
+          return json(400, { error: "invalid_body", message: "body must be a JSON object" });
+        }
+        const b = body as Record<string, unknown>;
+        const requested = Array.isArray(b.capabilities) ? b.capabilities : token.work;
+        // Intersect with the token's own work list: a payload can never
+        // expand what this worker is allowed to lease.
+        const allowed = (requested as unknown[]).filter(
+          (c): c is string => typeof c === "string" && token.work.includes(c),
+        );
+        const job = broker.lease(token.workerId, allowed);
+        if (!job) return json(200, { job: null });
+        return json(200, { job: publicJob(job) });
+      }
+
+      return json(404, { error: "not_found", message: "unknown route" });
+    },
+  });
+
+  const sweepMs = options.sweepMs ?? 10_000;
+  const timer = setInterval(() => {
+    try {
+      broker.expireLeases();
+    } catch {
+      // A failed sweep must not crash the server; the next sweep retries.
+    }
+  }, sweepMs);
+  timer.unref?.();
+
+  return {
+    server,
+    url: `http://${hostname}:${server.port}`,
+    stop() {
+      clearInterval(timer);
+      server.stop();
+      broker.close();
+    },
+  };
+}
+
+export function serveFromEnv(): ReturnType<typeof createServer> {
+  const broker = new Broker({
+    dbPath: process.env.BROKER_DB ?? "./data/broker.db",
+    leaseMs: process.env.BROKER_LEASE_MS ? Number(process.env.BROKER_LEASE_MS) : undefined,
+  });
+  const tokens = loadTokenStore();
+  return createServer({
+    broker,
+    tokens,
+    port: process.env.BROKER_PORT ? Number(process.env.BROKER_PORT) : 3000,
+    hostname: process.env.BROKER_HOST ?? "127.0.0.1",
+  });
+}

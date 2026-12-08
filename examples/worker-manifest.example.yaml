@@ -1,0 +1,30 @@
+# Example worker capability manifest.
+#
+# This file lives on the WORKER's own machine and is versioned by the worker.
+# The broker never receives it, and a job payload, chat message, or broker
+# response can never add a capability to it. The broker routes by capability
+# name only; the worker enforces the manifest locally before running anything.
+#
+# Copy this file to the worker, edit the capability list, and point the
+# worker at it with WORKER_MANIFEST=/path/to/worker-manifest.yaml.
+
+worker: worker-demo
+
+# Static capability names this worker may run. Keep the list narrow:
+# one capability per distinct thing the worker is allowed to do.
+capabilities:
+  - demo.health.read.v1
+
+# How far back a read-only check may look. The worker enforces this locally.
+maxLookbackMinutes: 60
+
+# What the worker may return: fixed fields only, bounded size.
+output:
+  fields:
+    - checked
+    - ok
+    - at
+  maxBytes: 4096
+
+# Production writes are denied for this example worker.
+productionWrites: denied

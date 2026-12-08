@@ -1,0 +1,12 @@
+{
+  "REPLACE_WITH_A_LONG_RANDOM_TOKEN_FOR_WORKER_A": {
+    "workerId": "worker-a",
+    "submit": ["demo.health.read.v1"],
+    "work": ["demo.health.read.v1"]
+  },
+  "REPLACE_WITH_A_LONG_RANDOM_TOKEN_FOR_WORKER_B": {
+    "workerId": "worker-b",
+    "submit": ["demo.health.read.v1"],
+    "work": []
+  }
+}
