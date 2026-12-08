@@ -15,6 +15,7 @@ import { isValidCapability } from "./types";
 export interface TokenStore {
   /** Returns the token record for a presented token, or null. */
   lookup(presented: string): WorkerToken | null;
+  workers?(): WorkerToken[];
 }
 
 function hashToken(token: string): Buffer {
@@ -43,6 +44,7 @@ function parseTokens(raw: unknown): Map<string, WorkerToken> {
     if (!Array.isArray(r.work) || !r.work.every(isValidCapability)) {
       throw new Error(`token record for ${r.workerId}: work must be a list of capability names`);
     }
+    if (/internal/i.test(r.workerId)) throw new Error("Internal identities are not permitted in fleet tokens");
     // Store by hash so the plaintext token is not kept in memory longer than load.
     store.set(hashToken(token).toString("hex"), {
       workerId: r.workerId,
@@ -67,6 +69,7 @@ export function loadTokenStore(): TokenStore {
   }
   const byHash = parseTokens(raw);
   return {
+    workers: () => [...byHash.values()].filter(w => w.work.length > 0),
     lookup(presented: string): WorkerToken | null {
       if (typeof presented !== "string" || presented.length === 0) return null;
       const presentedHash = hashToken(presented);
@@ -84,6 +87,7 @@ export function loadTokenStore(): TokenStore {
 export function tokenStoreFromObject(raw: Record<string, WorkerToken>): TokenStore {
   const byHash = parseTokens(raw);
   return {
+    workers: () => [...byHash.values()].filter(w => w.work.length > 0),
     lookup(presented: string): WorkerToken | null {
       if (typeof presented !== "string" || presented.length === 0) return null;
       const presentedHash = hashToken(presented);

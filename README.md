@@ -40,3 +40,28 @@ A web console shows the fleet, the broker queue, jobs, and capabilities, with a 
 ## Status
 
 Early prototype. The broker, capability manifests, tokens, and console are being built in this repo. See the issues for the current plan.
+
+## Run the combined prototype
+
+Install Bun 1.2 or newer. No npm dependencies are required. From the project root:
+
+```sh
+mkdir -p data
+bun -e 'const c=crypto.randomUUID(), w=crypto.randomUUID(); await Bun.write("tokens.json", JSON.stringify({[c]:{workerId:"console",submit:["demo.health.read.v1"],work:[]},[w]:{workerId:"worker-a",submit:[],work:["demo.health.read.v1"]}},null,2))'
+chmod 600 tokens.json
+BROKER_TOKENS_FILE=./tokens.json bun run start
+```
+
+Open http://127.0.0.1:3000 and enter the console token (the JSON key for the console identity). Tokens are kept only in browser memory. In another terminal, optionally run the original demo worker:
+
+```sh
+WORKER_TOKEN=$(bun -e 'const t=await Bun.file("tokens.json").json(); console.log(Object.keys(t).find(k=>t[k].workerId==="worker-a"))') POLL_INTERVAL_MS=3000 bun run worker
+```
+
+Submit `demo.health.read.v1` with target `demo` and payload `{}` to exercise the real queue. No demo data is inserted automatically. The demo worker is not a real Pi adapter. For additional managed peers, add distinct worker tokens and run their own locally configured workers. Restart the broker after editing tokens. Worker IDs serve as host aliases in this initial version; no host discovery or separate host inventory exists. Last contact is observed from lease polls and successful heartbeats, is in-memory, and resets on broker restart; it is not a network-health guarantee. Counters cover the latest 200 jobs only.
+
+The console uses the existing authenticated submit/list/cancel API. Workers, not browsers, call lease/heartbeat/complete. The added GET /v1/fleet exposes authorized worker IDs, capability lists and observed contact times, never tokens. Requeue submits a NEW job for failed/cancelled jobs after confirmation; it does not mutate the original job or retry effect_unknown. Cancellation fences broker results but cannot guarantee that a running external action stops. Target aliases describe work, not a specific host: the existing broker routes by capability only.
+
+Keep the broker private. Do not expose the prototype to the public internet; use a trusted private network and encrypted transport for remote access. The internal trust domain must have no token, no broker URL and no network access to the broker. Token configuration is the actual allowlist; the additional internal-name rejection is only a guardrail, not a substitute for network isolation. The console token must have an empty work list. Existing broker API permits authenticated users to list jobs; do not mix mutually untrusted users or sensitive payloads in this prototype.
+
+Run `bun test` for the original broker tests and the added console API tests. The supplied broker core and worker poller are unchanged. The UI uses plain HTML/CSS/JS served by Bun, without React or Vite. The Arena preview was not available as inspectable rendered content during implementation, so this is a reconstruction from the requested design features, not a pixel-identical port. Bun was unavailable in the build environment; browser and Bun integration tests remain to be run locally.

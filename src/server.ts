@@ -56,6 +56,7 @@ export function createServer(options: ServerOptions) {
     return tokens.lookup(presented);
   }
 
+  const seen = new Map<string, number>();
   const server = Bun.serve({
     port,
     hostname,
@@ -67,9 +68,15 @@ export function createServer(options: ServerOptions) {
         return json(200, { ok: true });
       }
 
+      if (req.method === "GET" && ["/", "/app.js", "/style.css"].includes(path)) {
+        return new Response(Bun.file(new URL(`../console/${path === "/" ? "index.html" : path.slice(1)}`, import.meta.url)), { headers: { "content-type": path === "/" ? "text/html; charset=utf-8" : path.endsWith(".js") ? "text/javascript" : "text/css" } });
+      }
       const token = authenticate(req);
       if (!token) return json(401, UNAUTHORISED);
 
+      if (req.method === "GET" && path === "/v1/fleet") {
+        return json(200, { requester: token.workerId, submit: token.submit, workers: (tokens.workers?.() ?? []).map(w => ({ id: w.workerId, capabilities: w.work, lastSeen: seen.get(w.workerId) ?? null })) });
+      }
       // POST /v1/jobs — submit
       if (req.method === "POST" && path === "/v1/jobs") {
         const body = await readBody(req);
@@ -81,6 +88,7 @@ export function createServer(options: ServerOptions) {
           // Generic denial: do not reveal whether the capability exists.
           return json(403, { error: "forbidden", message: "token may not submit this capability" });
         }
+        if (typeof b.targetAlias === "string" && /internal/i.test(b.targetAlias)) return json(403, { error: "forbidden" });
         const result = broker.submit({
           capability: b.capability,
           targetAlias: b.targetAlias,
@@ -127,6 +135,7 @@ export function createServer(options: ServerOptions) {
         }
         const result = broker.heartbeat(decodeURIComponent(actionMatch[1]), token.workerId, b.generation);
         if (isBrokerError(result)) return json(result.status, { error: result.code, message: result.message });
+        seen.set(token.workerId, Date.now());
         return json(200, { job: publicJob(result) });
       }
 
@@ -163,6 +172,7 @@ export function createServer(options: ServerOptions) {
         const allowed = (requested as unknown[]).filter(
           (c): c is string => typeof c === "string" && token.work.includes(c),
         );
+        if (token.work.length) seen.set(token.workerId, Date.now());
         const job = broker.lease(token.workerId, allowed);
         if (!job) return json(200, { job: null });
         return json(200, { job: publicJob(job) });
