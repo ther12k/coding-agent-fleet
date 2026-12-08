@@ -50,3 +50,7 @@ short.
 - [x] Console restyled to the Space kanban look — dark zinc theme, status
   pills, live worker dots, relative last-seen, connect notice; 17 tests pass
   (2026-12-09)
+- [x] Console rebuilt Space-style — worker/job/capability cards instead of
+  tables, stat cards, live status chip, hub-and-spoke topology with worker
+  nodes, Board progress bar; same API and functionality, 17 tests pass
+  (2026-12-09)
