@@ -22,10 +22,9 @@ short.
 
 ## Blocked
 
-- [ ] CI workflow upload — `.github/workflows/ci.yml` is written and tested
-  locally, but the GitHub connection returns 403 creating workflow files.
-  Unblock by uploading the file via the GitHub web UI, or by granting the
-  GitHub App the workflow permission and pushing again.
+- (empty — the CI upload blocker was not a permissions 403: workflow files only
+  register on the default branch, and `on.push.branches: [main]` kept the file
+  from running on feature branches. Pushing to `main` registered it.)
 
 ## Done
 
@@ -40,3 +39,6 @@ short.
   auth (`975d769`)
 - [x] CI workflow written (tests, React build, broker smoke test, E2E) and
   tested locally with the exact CI invocation; README badge added (`e7b5881`)
+- [x] CI running on GitHub — `.github/workflows/ci.yml` on `main`; first run
+  passed all steps: install, 17 tests, build, E2E (17/17), smoke test
+  (`06b49f9`)
