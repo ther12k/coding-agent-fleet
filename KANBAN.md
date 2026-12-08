@@ -6,8 +6,6 @@ short.
 
 ## To Do
 
-- [ ] Connect the 3 real Pi workers — laptop, Oracle/server, Muse VM — with real
-  tokens and capability manifests
 - [ ] Real laptop-only adapters (work only the laptop Pi can do, credentials stay
   on the laptop)
 - [ ] Muse as a fleet agent via scheduler polling (~1 min, pull-based, no push)
@@ -18,7 +16,9 @@ short.
 ## In Progress
 
 - [ ] Connect the 3 real Pi workers — tokens issued (laptop-pi, server-pi,
-  muse-vm-pi), broker lists them; worker pollers not yet running
+  muse-vm-pi), broker lists them; laptop-pi files installed by local agent
+  (2026-12-08), awaiting first broker check-in — subdomain URL still to be
+  set; server-pi and muse-vm-pi pollers not yet running
 
 ## Blocked
 
