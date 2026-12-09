@@ -14,6 +14,10 @@ worker: worker-demo
 # one capability per distinct thing the worker is allowed to do.
 capabilities:
   - demo.health.read.v1
+  # - pi.task.run.v1  # uncomment only on a worker whose owner deliberately
+  #   enables it: runs one non-interactive Pi task per job (`pi -p`, prompt
+  #   as argv, never a shell) as the worker's local user. See the laptop
+  #   manifest for the full notes. Never enable on a shared machine.
 
 # How far back a read-only check may look. The worker enforces this locally.
 maxLookbackMinutes: 60

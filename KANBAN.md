@@ -6,8 +6,6 @@ short.
 
 ## To Do
 
-- [ ] Real laptop-only adapters (work only the laptop Pi can do, credentials stay
-  on the laptop)
 - [ ] Muse as a fleet agent via scheduler polling (~1 min, pull-based, no push)
 - [ ] Browser click-through test of the console against the deployed broker
 - [ ] Internal trust domain deployment separation (no token, no broker URL, no
@@ -65,3 +63,15 @@ short.
   of main with .header-inner, pseudo-element topology connectors 16+16px,
   task-card title hierarchy, 44px inputs, 6px metadata chips; same API and
   functionality, 17 tests pass (2026-12-09)
+- [x] Real laptop-only adapters — `pi.task.run.v1`: broker jobs run Pi on
+  the laptop (prompt ≤8000 chars, timeout 10 min default / 30 min max,
+  output ~4 KB, argv spawn, no shell). Worker install finished 2026-12-09
+  ~14:55 WIB (local agent: code + manifest only, live env/token kept;
+  service PATH drop-in `10-pi-path.conf`; Pi 1.8.0 in place; models.json
+  9router, 27 models). First real Pi job via broker completed
+  (combo-gemini-3, exit 0, output OK); verification probe f92bdf9f
+  completed exit 0, "OK", 19s. Broker tokens updated + restarted
+  2026-12-09 11:37 WIB. Note: GLM 5.4 rate-limited 429 (5h usage limit)
+  ~14:55 WIB, combo-gemini-3 the working route; CCS Luna (ccs/gpt-6-luna)
+  is the designated last fallback for the Pi combo. 32 tests pass
+  (2026-12-09)
