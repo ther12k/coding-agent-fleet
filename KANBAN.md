@@ -59,3 +59,8 @@ short.
   tabs, Space sidebar (MENU/BOARD shortcuts/STATUS/PROGRESS), horizontal
   Kanban with Board search, responsive 2×2 topology, compact spacing and
   forms; same API and functionality, 17 tests pass (2026-12-09)
+- [x] Console styling fixes from ChatGPT Instant review (2026-12-09,
+  CSS 79.4/HTML 80) — Preflight reset, explicit line-heights, header out
+  of main with .header-inner, pseudo-element topology connectors 16+16px,
+  task-card title hierarchy, 44px inputs, 6px metadata chips; same API and
+  functionality, 17 tests pass (2026-12-09)
