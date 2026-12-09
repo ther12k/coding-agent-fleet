@@ -17,8 +17,9 @@ short.
 
 - [ ] Connect the 3 real Pi workers — tokens issued (laptop-pi, server-pi,
   muse-vm-pi, halotec-pi); server-pi LIVE on ther12k (systemd, test job
-  completed 2026-12-08); laptop-pi files installed by local agent, awaiting
-  first check-in; halotec-pi container running on halotec, awaiting subdomain
+  completed 2026-12-08); laptop-pi LIVE since 2026-12-09 10:20 WIB
+  (tailnet BROKER_URL, test job ce583ab9 completed 10:27 WIB);
+  halotec-pi container running on halotec, awaiting subdomain
   URL; muse-vm-pi poller not yet running
 
 ## Blocked
