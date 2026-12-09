@@ -54,3 +54,8 @@ short.
   tables, stat cards, live status chip, hub-and-spoke topology with worker
   nodes, Board progress bar; same API and functionality, 17 tests pass
   (2026-12-09)
+- [x] Console rebuilt to Space parity (ChatGPT Instant verdict
+  2026-12-09) — Board/Fleet views with Board default, segmented mobile
+  tabs, Space sidebar (MENU/BOARD shortcuts/STATUS/PROGRESS), horizontal
+  Kanban with Board search, responsive 2×2 topology, compact spacing and
+  forms; same API and functionality, 17 tests pass (2026-12-09)

@@ -88,22 +88,75 @@ function App(){
   const boardTotal=boardTasks.reduce((n,c)=>n+c.tasks.length,0);
   const boardDone=boardTasks.reduce((n,c)=>n+c.tasks.filter(t=>t.done).length,0);
   const boardPct=boardTotal?Math.round(boardDone/boardTotal*100):0;
+  const [boardCol,setBoardCol]=useState('All');
+  const [boardQuery,setBoardQuery]=useState('');
+  type View='board'|'fleet';
+  const [view,setView]=useState<View>('board');
+  const q=boardQuery.trim().toLowerCase();
+  const visibleBoard=(boardCol==='All'?boardTasks:boardTasks.filter(c=>c.name===boardCol)).map(c=>({...c,tasks:q?c.tasks.filter(t=>t.text.toLowerCase().includes(q)):c.tasks}));
   const chip=session&&fleet?'live':session?'warn':'off';
 
   return <>
     <aside>
-      <h2>◈ Pi Fleet</h2><small>CONTROL PLANE</small>
-      <nav>{['Overview','Fleet','Jobs','Capabilities','Board'].map(n=><a key={n} href={'#'+n.toLowerCase()}>{n}</a>)}</nav>
+      <h2>◈ Pi Fleet Console</h2><small>HUB-AND-SPOKE · KANBAN</small>
+      <div className="side-section menu-section"><h3>MENU</h3>
+        <nav>{(['board','fleet'] as View[]).map(v=><button key={v} className={view===v?'active':''} aria-current={view===v?'page':undefined} onClick={()=>setView(v)}>{v==='board'?'Board':'Fleet'}</button>)}</nav>
+      </div>
+      <div className="side-section"><h3>BOARD</h3>
+        {[{name:'All',tasks:boardTasks.flatMap(c=>c.tasks)},...boardTasks].map(c=><button key={c.name} className="side-item" onClick={()=>{setView('board');setBoardCol(c.name);document.getElementById('board')?.scrollIntoView()}}><span>{c.name}</span><span className="side-count">{c.tasks.length}</span></button>)}
+      </div>
+      <div className="side-section"><h3>STATUS</h3>
+        <p className="legend"><span className="dot live"></span>Live</p>
+        <p className="legend"><span className="dot"></span>Offline</p>
+      </div>
+      <div className="side-section"><h3>PROGRESS</h3>
+        <div className="progress"><span style={{width:boardPct+'%'}}></span></div>
+        <p className="muted">{boardDone}/{boardTotal} done · {boardPct}%</p>
+      </div>
     </aside>
     <main>
       <header>
-        <div><small>FLEET / OVERVIEW</small><h1>Fleet Console</h1></div>
+        <div><small>{view==='board'?'WORKSPACE / BOARD':'FLEET / OVERVIEW'}</small><h1>{view==='board'?'Project Board':'Fleet Console'}</h1></div>
         <div className="head-right">
           <span className={'status-chip '+chip}>{session&&fleet?'● Live':session?'● Connecting…':'○ Disconnected'}</span>
           <button onClick={()=>setLight(!light)}>{light?'Dark':'Light'} mode</button>
         </div>
       </header>
 
+      <div className="mobile-tabs" role="group" aria-label="View">{(['board','fleet'] as View[]).map(v=><button key={v} aria-pressed={view===v} className={view===v?'active':''} onClick={()=>setView(v)}>{v==='board'?'Board':'Fleet'}</button>)}</div>
+
+      <div hidden={view!=='board'}>
+      <section id="board">
+        <h2>Board <small>Project tasks · from KANBAN.md</small></h2>
+        <div className="topology-panel">
+          <h3>Network topology</h3>
+          <div className="hub">◈ Thin broker<small>SQLite · durable queue</small></div>
+          {workers.length>0&&<div className="spokes" style={{'--worker-count':workers.length} as React.CSSProperties}>{workers.map(w=>
+            <div className="branch" key={w.id}>
+              <div className="node"><span className={live(w)?'dot live':'dot'}></span>{w.id}<small>{contact(w)}</small>
+                <span className="chips">{w.capabilities.map(c=><span className="chip" key={c}>{c}</span>)}</span>
+              </div>
+            </div>)}
+          </div>}
+          {!workers.length&&<p className="empty">No managed workers observed.</p>}
+        </div>
+        {board===null?<p>Loading board…</p>:<>
+          <div className="progress"><span style={{width:boardPct+'%'}}></span></div>
+          <p className="muted">{boardDone}/{boardTotal} done · {boardPct}%</p>
+          <input className="board-search" type="search" value={boardQuery} onChange={e=>setBoardQuery(e.target.value)} placeholder="Search tasks" aria-label="Search tasks"/>
+          <div className="board-pills" role="tablist" aria-label="Board columns">{['All',...boardTasks.map(c=>c.name)].map(n=><button key={n} role="tab" aria-selected={boardCol===n} className={boardCol===n?'pill-btn active':'pill-btn'} onClick={()=>setBoardCol(n)}>{n}{n!=='All'?' '+boardTasks.find(c=>c.name===n)!.tasks.length:''}</button>)}</div>
+          <div className="board">{visibleBoard.map(col=>
+            <div className="board-col" key={col.name}>
+              <h3>{col.name} <small>{col.tasks.length}</small></h3>
+              {col.tasks.map((t,i)=><div className={t.done?'board-card done':'board-card'} key={i}>{t.done?'☑ ':'☐ '}{t.text}</div>)}
+              {!col.tasks.length&&<p>No tasks.</p>}
+            </div>)}
+          </div>
+        </>}
+      </section>
+      </div>
+
+      <div hidden={view!=='fleet'}>
       <form className="login" onSubmit={e=>{e.preventDefault();connect(draft)}}>
         <label>Broker access<input type="password" value={draft} onChange={e=>setDraft(e.target.value)} required autoComplete="off" placeholder="Bearer token"/></label>
         <button>Connect</button>
@@ -121,21 +174,7 @@ function App(){
           <div className="stat-card"><b>{fleet?leasedCount:'—'}</b><small>Leased</small></div>
           <div className="stat-card"><b>{fleet?completedCount:'—'}</b><small>Completed</small></div>
         </div>
-        <div className="topology-panel">
-          <h3>Network topology</h3>
-          <div className="hub">◈ Thin broker<small>SQLite · durable queue</small></div>
-          {workers.length>0&&<div className="spokes" style={{gridTemplateColumns:`repeat(${workers.length}, minmax(140px,1fr))`}}>{workers.map(w=>
-            <div className="branch" key={w.id}>
-              <div className="node"><span className={live(w)?'dot live':'dot'}></span>{w.id}<small>{contact(w)}</small>
-                <span className="chips">{w.capabilities.map(c=><span className="chip" key={c}>{c}</span>)}</span>
-              </div>
-            </div>)}
-          </div>}
-          {!workers.length&&<p className="empty">No managed workers observed.</p>}
-        </div>
       </section>
-
-      <section className="isolated" aria-label="Internal Trust Domain"><p>Internal-only · Tidak dikelola console ini</p></section>
 
       <section id="fleet">
         <h2>Fleet <small>Managed workers / host identity</small></h2>
@@ -155,7 +194,7 @@ function App(){
         <form onSubmit={e=>{e.preventDefault();try{const p=JSON.parse(payload);if(!p||typeof p!=='object'||Array.isArray(p))throw Error('Payload must be a JSON object');void mutate('/v1/jobs',{capability:cap,targetAlias:target,payload:p})}catch(e){setError(String(e))}}}>
           <label>Capability<select required value={cap} onChange={e=>setCap(e.target.value)}>{fleet?.submit.map(c=><option key={c}>{c}</option>)}</select></label>
           <label>Target alias<input required pattern="[a-z0-9][a-z0-9._\-]*" value={target} onChange={e=>setTarget(e.target.value)}/></label>
-          <label>Payload JSON<textarea value={payload} onChange={e=>setPayload(e.target.value)}/></label>
+          <label className="payload-field">Payload JSON<textarea value={payload} onChange={e=>setPayload(e.target.value)}/></label>
           <button disabled={busy||!fleet||!cap}>Submit job</button>
         </form>
         {jobs.length>0
@@ -185,20 +224,9 @@ function App(){
           :<p className="empty">No capabilities observed.</p>}
       </section>
 
-      <section id="board">
-        <h2>Board <small>Project tasks · from KANBAN.md</small></h2>
-        {board===null?<p>Loading board…</p>:<>
-          <div className="progress"><span style={{width:boardPct+'%'}}></span></div>
-          <p className="muted">{boardDone}/{boardTotal} done · {boardPct}%</p>
-          <div className="board">{board.map(col=>
-            <div className="board-col" key={col.name}>
-              <h3>{col.name} <small>{col.tasks.length}</small></h3>
-              {col.tasks.map((t,i)=><div className={t.done?'board-card done':'board-card'} key={i}>{t.done?'☑ ':'☐ '}{t.text}</div>)}
-              {!col.tasks.length&&<p>No tasks.</p>}
-            </div>)}
-          </div>
-        </>}
-      </section>
+      </div>
+
+      <section className="isolated" aria-label="Internal Trust Domain"><p>Internal-only · Tidak dikelola console ini</p></section>
     </main>
   </>;
 }
