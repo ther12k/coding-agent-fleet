@@ -111,6 +111,23 @@ function App(){
     finally{if(current.current===session)setBusy(false)}
   }
 
+  // Full job logs (Pi transcript + stdout/stderr) shipped to the broker
+  // by the worker / Pi log hook. Fetched on demand, not on the refresh
+  // tick — logs only arrive when a run finishes.
+  async function loadLogs(jobId:string){
+    if(!session)return;
+    setLogJobId(jobId);setLogLoading(true);setLogError('');setLogText('');setLogUpdatedAt(null);
+    try{
+      const data=await api<{jobId:string;log:string;updatedAt:number}>(session.token,`/v1/jobs/${encodeURIComponent(jobId)}/logs`);
+      if(current.current!==session)return;
+      setLogText(data.log);setLogUpdatedAt(data.updatedAt);
+    }catch(e){
+      if(current.current===session)setLogError(String(e));
+    }finally{
+      if(current.current===session)setLogLoading(false);
+    }
+  }
+
   const workers=fleet?.workers??[];
   const caps=[...new Set(workers.flatMap(w=>w.capabilities))].sort();
   const ago=(t:number)=>{const s=Math.max(0,Math.floor((Date.now()-t)/1000));if(s<60)return s+'s ago';const m=Math.floor(s/60);if(m<60)return m+'m ago';const h=Math.floor(m/60);if(h<24)return h+'h ago';return Math.floor(h/24)+'d ago'};
@@ -126,6 +143,11 @@ function App(){
   const boardPct=boardTotal?Math.round(boardDone/boardTotal*100):0;
   const [boardCol,setBoardCol]=useState('To Do');
   const [boardQuery,setBoardQuery]=useState('');
+  const [logJobId,setLogJobId]=useState<string|null>(null);
+  const [logText,setLogText]=useState('');
+  const [logUpdatedAt,setLogUpdatedAt]=useState<number|null>(null);
+  const [logLoading,setLogLoading]=useState(false);
+  const [logError,setLogError]=useState('');
   type View='board'|'fleet';
   const [view,setView]=useState<View>('board');
   const q=boardQuery.trim().toLowerCase();
@@ -343,6 +365,7 @@ function App(){
                   <div className="job-side">
                     <span className={'job-pill '+j.status}>{j.status}</span>
                     <div className="job-actions">
+                      <button className="btn-ghost btn-sm" onClick={()=>void loadLogs(j.id)}>Logs</button>
                       <button className="btn-ghost btn-sm" disabled={busy||j.requester!==fleet?.requester||!['pending','leased','expired'].includes(j.status)} onClick={()=>void mutate(`/v1/jobs/${encodeURIComponent(j.id)}/cancel`,{})}>Cancel</button>
                       <button className="btn-ghost btn-sm" disabled={busy||j.requester!==fleet?.requester||!['failed','cancelled'].includes(j.status)||!fleet?.submit.includes(j.capability)} onClick={()=>{if(confirm('Submit a new job? Confirm the previous attempt had no unsafe side effects.'))void mutate('/v1/jobs',{capability:j.capability,targetAlias:j.targetAlias,payload:j.payload})}}>Requeue</button>
                     </div>
@@ -350,6 +373,23 @@ function App(){
                 </div>))}
               </div>
               :<p className="empty">No jobs to display.</p>}
+            {logJobId&&<section className="log-panel" aria-label="Job logs">
+              <div className="panel-head">
+                <div className="panel-heading">
+                  <h3 className="panel-title">Logs · <span className="mono">{logJobId.slice(0,8)}</span></h3>
+                  <p className="panel-sub">{logUpdatedAt?`Updated ${new Date(logUpdatedAt).toLocaleString()} · ${logText.length.toLocaleString()} chars`:'No logs loaded'}</p>
+                </div>
+                <div className="fleet-actions">
+                  <button type="button" className="btn-ghost btn-sm" disabled={logLoading} onClick={()=>void loadLogs(logJobId)}>Refresh</button>
+                  <button type="button" className="btn-ghost btn-sm" onClick={()=>{setLogJobId(null);setLogText('');setLogError('');setLogUpdatedAt(null);}}>Close</button>
+                </div>
+              </div>
+              {logLoading
+                ?<p className="empty">Loading logs…</p>
+                :logError?<p role="alert" className="alert">{logError}</p>
+                :logText?<pre className="log-pre">{logText}</pre>
+                :<p className="empty">No logs for this job yet — logs arrive when the run finishes.</p>}
+            </section>}
             {fleet&&<details className="raw"><summary>Raw /v1/jobs response</summary><pre>{JSON.stringify(jobs,null,2)}</pre></details>}
           </section>
 

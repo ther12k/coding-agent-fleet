@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runPiTask, validatePiTaskPayload, PI_TASK_CAPABILITY } from "../src/worker";
+import { runPiTask, validatePiTaskPayload, postJobLog, PI_TASK_CAPABILITY } from "../src/worker";
 import { byteLength } from "../src/types";
 
 const CAP = PI_TASK_CAPABILITY;
@@ -53,21 +53,34 @@ echo
 exit 0
 `;
 
+const MEDIUM_STUB = `#!/bin/sh
+head -c 6000 /dev/zero | tr '\\0' 'x'
+echo
+exit 0
+`;
+
 const INJECTION_STUB = `#!/bin/sh
 echo "ARGS:$@"
 exit 0
 `;
 
 let savedPath: string;
+let savedFetch: typeof fetch;
 let dirs: string[] = [];
 
 beforeEach(() => {
   savedPath = process.env.PATH ?? "";
   dirs = [];
+  // runPiTask now POSTs the full log to the broker after every run. The
+  // tests have no broker, so swallow that upload by default; the log
+  // tests below install their own capturing/rejecting fetch instead.
+  savedFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response("{}", { status: 200 })) as typeof fetch;
 });
 
 afterEach(() => {
   process.env.PATH = savedPath;
+  globalThis.fetch = savedFetch;
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
 
@@ -221,5 +234,100 @@ describe("runPiTask with stubbed pi", () => {
     const r = await runPiTask(job({ prompt: "hi" }));
     expect(r.status).toBe("failed");
     expect(r.errorCode).toBe("pi_not_found");
+  });
+});
+
+describe("postJobLog (best-effort log upload)", () => {
+  type Call = { url: string; init: RequestInit };
+  function captureFetch(impl: (url: string, init: RequestInit) => Promise<Response>) {
+    const calls: Call[] = [];
+    const prev = globalThis.fetch;
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} });
+      return impl(String(url), init ?? {});
+    }) as typeof fetch;
+    return { calls, restore: () => { globalThis.fetch = prev; } };
+  }
+
+  test("posts generation, log and source to the job logs endpoint", async () => {
+    const { calls, restore } = captureFetch(async () => new Response("{}", { status: 200 }));
+    try {
+      await postJobLog("http://127.0.0.1:3999", "tok-123", "job-9", 2, "hello log", "pi-stdout");
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe("http://127.0.0.1:3999/v1/jobs/job-9/logs");
+      const body = JSON.parse(String(calls[0].init.body));
+      expect(body).toEqual({ generation: 2, log: "hello log", source: "pi-stdout" });
+      expect(calls[0].init.headers).toMatchObject({ authorization: "Bearer tok-123" });
+    } finally {
+      restore();
+    }
+  });
+
+  test("server 500: resolves without throwing", async () => {
+    const { restore } = captureFetch(async () => new Response("nope", { status: 500 }));
+    try {
+      await expect(postJobLog("http://127.0.0.1:3999", "tok", "job-9", 1, "x", "pi-stdout")).resolves.toBeUndefined();
+    } finally {
+      restore();
+    }
+  });
+
+  test("network failure: resolves without throwing", async () => {
+    const { restore } = captureFetch(async () => { throw new Error("connection refused"); });
+    try {
+      await expect(postJobLog("http://127.0.0.1:3999", "tok", "job-9", 1, "x", "pi-stdout")).resolves.toBeUndefined();
+    } finally {
+      restore();
+    }
+  });
+
+  test("empty log: no request at all", async () => {
+    const { calls, restore } = captureFetch(async () => new Response("{}", { status: 200 }));
+    try {
+      await postJobLog("http://127.0.0.1:3999", "tok", "job-9", 1, "", "pi-stdout");
+      expect(calls).toHaveLength(0);
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("runPiTask log upload", () => {
+  test("full stdout beyond the 4K summary is posted; summary stays truncated", async () => {
+    useStub(MEDIUM_STUB);
+    const bodies: string[] = [];
+    const prev = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      bodies.push(String(init?.body ?? ""));
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    try {
+      const r = await runPiTask(job({ prompt: "big" }));
+      expect(r.status).toBe("completed");
+      const out = String((r.summary as Record<string, unknown>).output);
+      expect(out.length).toBeLessThanOrEqual(4096 + 30);
+      expect(out).toContain("[output truncated]");
+      expect(bodies).toHaveLength(1);
+      const posted = JSON.parse(bodies[0]) as { log: string; source: string; generation: number };
+      expect(posted.source).toBe("pi-stdout");
+      expect(posted.generation).toBe(0);
+      // The posted log carries all 6000 chars; the summary only the first 4K.
+      expect(posted.log.length).toBeGreaterThan(6000);
+      expect(posted.log).toContain("x".repeat(6000));
+    } finally {
+      globalThis.fetch = prev;
+    }
+  });
+
+  test("failed upload does not fail the job", async () => {
+    useStub(ECHO_STUB);
+    const prev = globalThis.fetch;
+    globalThis.fetch = (async () => { throw new Error("broker down"); }) as typeof fetch;
+    try {
+      const r = await runPiTask(job({ prompt: "do the thing" }));
+      expect(r.status).toBe("completed");
+    } finally {
+      globalThis.fetch = prev;
+    }
   });
 });

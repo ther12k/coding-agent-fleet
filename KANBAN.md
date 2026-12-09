@@ -75,3 +75,10 @@ short.
   ~14:55 WIB, combo-gemini-3 the working route; CCS Luna (ccs/gpt-6-luna)
   is the designated last fallback for the Pi combo. 32 tests pass
   (2026-12-09)
+- [x] Job logs in console (Pi log hook) — broker `job_logs` table +
+  `POST /v1/jobs/:id/logs` (lease holder only, 512 KiB cap) +
+  `GET /v1/jobs/:id/logs`; worker ships full Pi stdout+stderr after
+  every Pi run (best-effort, never fails the job); console Logs button +
+  scrollable log panel per job; native Pi hook
+  (`examples/pi-fleet-log-hook.ts`, `agent_settled` event, inert without
+  `FLEET_*` env). 54 tests pass, build clean (2026-12-09)

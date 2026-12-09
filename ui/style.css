@@ -216,6 +216,10 @@ details.raw{border:1px solid var(--border);border-radius:12px;background:var(--s
 details.raw summary{font-size:12px;color:var(--dim);cursor:pointer;line-height:16px}
 details.raw pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.625;max-height:256px;overflow:auto;margin:10px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
 
+/* Job logs: full Pi transcript + stdout/stderr for one job */
+.log-panel{border:1px solid var(--border);border-radius:12px;background:var(--surface-2);padding:14px;margin-top:12px}
+.log-pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.625;max-height:384px;overflow:auto;margin:10px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text)}
+
 /* Internal trust domain: always separate, never linked to the broker */
 .isolated{border:1px dashed var(--border-strong);background:transparent;border-radius:12px;padding:14px 18px;margin:16px 0;color:var(--dim);font-size:14px;line-height:20px}
 .isolated p{margin:0}

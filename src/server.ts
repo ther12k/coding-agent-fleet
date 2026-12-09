@@ -4,7 +4,7 @@
 import { Elysia } from "elysia";
 import { Broker, isBrokerError } from "./broker";
 import { loadTokenStore, type TokenStore } from "./tokens";
-import { MAX_BODY_BYTES, type WorkerToken } from "./types";
+import { MAX_BODY_BYTES, MAX_LOG_POST_BYTES, type WorkerToken } from "./types";
 
 export interface ServerOptions {
   broker: Broker;
@@ -33,9 +33,9 @@ function json(status: number, body: unknown): Response {
   });
 }
 
-async function readBody(req: Request): Promise<unknown | { error: string }> {
+async function readBody(req: Request, maxBytes: number = MAX_BODY_BYTES): Promise<unknown | { error: string }> {
   const text = await req.text();
-  if (text.length > MAX_BODY_BYTES) return { error: "body too large" };
+  if (text.length > maxBytes) return { error: "body too large" };
   if (!text) return {};
   try {
     return JSON.parse(text) as unknown;
@@ -125,12 +125,46 @@ export function createServer(options: ServerOptions) {
 
       const jobMatch = path.match(/^\/v1\/jobs\/([^/]+)$/);
       const actionMatch = path.match(/^\/v1\/jobs\/([^/]+)\/(cancel|heartbeat|complete)$/);
+      const logsMatch = path.match(/^\/v1\/jobs\/([^/]+)\/logs$/);
 
       // GET /v1/jobs/{id}
       if (req.method === "GET" && jobMatch) {
         const job = broker.getJob(decodeURIComponent(jobMatch[1]));
         if (!job) return json(404, { error: "not_found", message: "job not found" });
         return json(200, { job: publicJob(job) });
+      }
+
+      // GET /v1/jobs/{id}/logs — any authenticated token may read (the
+      // console uses its submit token). 404 when the job has no log yet.
+      if (req.method === "GET" && logsMatch) {
+        const jobId = decodeURIComponent(logsMatch[1]);
+        if (!broker.getJob(jobId)) return json(404, { error: "not_found", message: "job not found" });
+        const stored = broker.getJobLog(jobId);
+        if (!stored) return json(404, { error: "not_found", message: "no logs for this job yet" });
+        return json(200, { jobId, log: stored.log, updatedAt: stored.updatedAt });
+      }
+
+      // POST /v1/jobs/{id}/logs — the lease holder appends log text. Same
+      // ownership + fencing check as complete; a larger body limit applies
+      // because a full Pi transcript is bigger than other API bodies.
+      if (req.method === "POST" && logsMatch) {
+        const body = await readBody(req, MAX_LOG_POST_BYTES + 4096);
+        if (typeof body !== "object" || body === null || Array.isArray(body) || "error" in body) {
+          return json(400, { error: "invalid_body", message: "body must be a JSON object" });
+        }
+        const b = body as Record<string, unknown>;
+        if (typeof b.generation !== "number" || typeof b.log !== "string") {
+          return json(400, { error: "invalid_body", message: "generation and log are required" });
+        }
+        const result = broker.appendJobLog(
+          decodeURIComponent(logsMatch[1]),
+          token.workerId,
+          b.generation,
+          b.log,
+          b.source,
+        );
+        if (isBrokerError(result)) return json(result.status, { error: result.code, message: result.message });
+        return json(200, result);
       }
 
       // POST /v1/jobs/{id}/cancel

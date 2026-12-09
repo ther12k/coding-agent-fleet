@@ -70,6 +70,10 @@ export const MAX_PAYLOAD_BYTES = 16 * 1024;
 export const MAX_RESULT_BYTES = 16 * 1024;
 export const MAX_BODY_BYTES = 64 * 1024;
 export const MAX_SUMMARY_BYTES = 4 * 1024;
+/** Stored per-job log cap: oldest content is dropped beyond this. */
+export const MAX_JOB_LOG_BYTES = 512 * 1024;
+/** Largest single log upload the broker accepts (log + JSON overhead). */
+export const MAX_LOG_POST_BYTES = 640 * 1024;
 
 /** One retry after a lease expires, then the job fails. */
 export const MAX_RETRIES = 1;

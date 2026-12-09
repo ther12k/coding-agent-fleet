@@ -110,6 +110,10 @@ const PI_TASK_MIN_TIMEOUT_MS = 1_000;
 const PI_TASK_MAX_OUTPUT_CHARS = 4096;
 const PI_TASK_MAX_ERROR_CHARS = 1024;
 const PI_TASK_MAX_SUMMARY_BYTES = 4000; // broker rejects larger summaries
+// Full log kept for the broker log endpoint (the summary above stays 4 KB).
+// Stdout + stderr together stay under the broker's 512 KiB stored-log cap.
+const PI_TASK_MAX_LOG_STDOUT_CHARS = 448 * 1024;
+const PI_TASK_MAX_LOG_STDERR_CHARS = 64 * 1024;
 const PI_TASK_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}$/;
 
 export interface PiTaskInput {
@@ -214,6 +218,30 @@ function fitSummary(summary: Record<string, unknown>, reserve = 0): Record<strin
   return summary;
 }
 
+/** Ship a Pi run's full log to the broker. Best-effort by design: a failed
+ *  upload is logged locally and never fails the job — the bounded summary
+ *  in `complete` is the delivery the job depends on. Exported for tests. */
+export async function postJobLog(
+  brokerUrl: string,
+  token: string,
+  jobId: string,
+  generation: number,
+  log: string,
+  source: string,
+): Promise<void> {
+  if (!log) return;
+  try {
+    const res = await fetch(`${brokerUrl.replace(/\/$/, "")}/v1/jobs/${encodeURIComponent(jobId)}/logs`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ generation, log, source }),
+    });
+    if (!res.ok) console.error(`log upload failed: HTTP ${res.status}`);
+  } catch (e) {
+    console.error("log upload error (job result unaffected)", e);
+  }
+}
+
 export async function runPiTask(job: LeasedJob): Promise<JobResult> {
   const started = Date.now();
   const modelLabel = (m: string | null) => m ?? "default";
@@ -239,13 +267,21 @@ export async function runPiTask(job: LeasedJob): Promise<JobResult> {
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     // Pass env explicitly: Bun resolves the binary from the env given here,
-    // so the worker always uses the PATH it was started with.
+    // so the worker always uses the PATH it was started with. The FLEET_*
+    // vars let an installed Pi log hook (examples/pi-fleet-log-hook.ts)
+    // ship the session transcript to this same job's log endpoint; they
+    // carry no secrets beyond the worker token the child already inherits.
     proc = Bun.spawn(argv, {
       cwd: workdir,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env },
+      env: {
+        ...process.env,
+        FLEET_BROKER_URL: BROKER_URL,
+        FLEET_JOB_ID: job.id,
+        FLEET_JOB_GENERATION: String(job.generation),
+      },
     });
   } catch (e) {
     if ((e as { code?: unknown })?.code === "ENOENT") {
@@ -272,17 +308,28 @@ export async function runPiTask(job: LeasedJob): Promise<JobResult> {
     // Wait for the process to exit, then give the pipes a brief grace
     // period to flush. A killed process's children can hold the pipe open
     // indefinitely, so the reads must not be awaited forever.
+    // The pipes are read at the full-log caps; the bounded summary below
+    // is sliced out of that full text, so one read serves both.
     const reads = Promise.all([
-      readCapped(proc.stdout, PI_TASK_MAX_OUTPUT_CHARS),
-      readCapped(proc.stderr, PI_TASK_MAX_ERROR_CHARS),
+      readCapped(proc.stdout, PI_TASK_MAX_LOG_STDOUT_CHARS),
+      readCapped(proc.stderr, PI_TASK_MAX_LOG_STDERR_CHARS),
     ]);
     const exitCode = await proc.exited;
     const drained = await Promise.race([
       reads.then((v) => ({ done: true as const, v })),
       new Promise<{ done: false }>((resolve) => setTimeout(() => resolve({ done: false }), 1000)),
     ]);
-    const out = drained.done ? drained.v[0] : { text: "", truncated: true };
-    const err = drained.done ? drained.v[1] : { text: "", truncated: true };
+    const outFull = drained.done ? drained.v[0] : { text: "", truncated: true };
+    const errFull = drained.done ? drained.v[1] : { text: "", truncated: true };
+    // Summary slices: first 4 KiB / 1 KiB of the full text.
+    const out = {
+      text: outFull.text.slice(0, PI_TASK_MAX_OUTPUT_CHARS),
+      truncated: outFull.text.length > PI_TASK_MAX_OUTPUT_CHARS || outFull.truncated,
+    };
+    const err = {
+      text: errFull.text.slice(0, PI_TASK_MAX_ERROR_CHARS),
+      truncated: errFull.text.length > PI_TASK_MAX_ERROR_CHARS || errFull.truncated,
+    };
     const durationMs = Date.now() - started;
     const reserve = (out.truncated ? 25 : 0) + (err.truncated ? 25 : 0);
     const summary = fitSummary(
@@ -302,24 +349,27 @@ export async function runPiTask(job: LeasedJob): Promise<JobResult> {
     if (err.truncated && typeof summary.error === "string") {
       summary.error = `${summary.error}\n…[stderr truncated]`;
     }
+    // Full log for the hub: all of stdout, then stderr under its own
+    // marker. Ships best-effort; a failed upload never changes the result.
+    const logText = outFull.text + (errFull.text ? `\n[stderr]\n${errFull.text}` : "");
+    let status: "completed" | "failed";
+    let errorCode: string | undefined;
     if (timedOut) {
-      return {
-        capability: job.capability,
-        targetAlias: job.targetAlias,
-        status: "failed",
-        summary,
-        errorCode: "timeout",
-      };
+      status = "failed";
+      errorCode = "timeout";
+    } else if (exitCode === 0) {
+      status = "completed";
+    } else {
+      status = "failed";
+      errorCode = "pi_failed";
     }
-    if (exitCode === 0) {
-      return { capability: job.capability, targetAlias: job.targetAlias, status: "completed", summary };
-    }
+    await postJobLog(BROKER_URL, TOKEN, job.id, job.generation, logText, "pi-stdout");
     return {
       capability: job.capability,
       targetAlias: job.targetAlias,
-      status: "failed",
+      status,
       summary,
-      errorCode: "pi_failed",
+      ...(errorCode ? { errorCode } : {}),
     };
   } finally {
     clearTimeout(timer);

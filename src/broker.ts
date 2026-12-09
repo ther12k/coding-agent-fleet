@@ -12,6 +12,8 @@ import {
   byteLength,
   isValidCapability,
   isValidTargetAlias,
+  MAX_JOB_LOG_BYTES,
+  MAX_LOG_POST_BYTES,
   MAX_PAYLOAD_BYTES,
   MAX_RETRIES,
   validateResult,
@@ -29,6 +31,8 @@ export interface BrokerOptions {
   leaseMs?: number;
   /** Clock, injectable for tests. Default: Date.now. */
   now?: () => number;
+  /** Stored per-job log cap in bytes. Default: MAX_JOB_LOG_BYTES (512 KiB). */
+  maxLogBytes?: number;
 }
 
 export type BrokerError = { status: number; code: string; message: string };
@@ -36,10 +40,24 @@ function err(status: number, code: string, message: string): BrokerError {
   return { status, code, message };
 }
 
+/**
+ * Drop the oldest bytes of `text` until it fits `maxBytes`, without
+ * splitting a multi-byte UTF-8 character at the cut.
+ */
+export function trimLogToCap(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  const cut = buf.subarray(buf.length - maxBytes);
+  let i = 0;
+  while (i < cut.length && (cut[i] & 0xc0) === 0x80) i++;
+  return cut.subarray(i).toString("utf8");
+}
+
 export class Broker {
   private db: Database;
   private leaseMs: number;
   private now: () => number;
+  private maxLogBytes: number;
 
   constructor(options: BrokerOptions = {}) {
     this.db = options.db ?? new Database(options.dbPath ?? "./data/broker.db", { create: true });
@@ -47,6 +65,7 @@ export class Broker {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.leaseMs = options.leaseMs ?? 5 * 60 * 1000;
     this.now = options.now ?? Date.now;
+    this.maxLogBytes = options.maxLogBytes ?? MAX_JOB_LOG_BYTES;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY,
@@ -78,6 +97,11 @@ export class Broker {
         detail TEXT
       );
       CREATE INDEX IF NOT EXISTS job_events_job_idx ON job_events(job_id, at);
+      CREATE TABLE IF NOT EXISTS job_logs (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+        log TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -143,6 +167,61 @@ export class Broker {
       .query("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?")
       .all(Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
     return rows.map((r) => this.rowToJob(r));
+  }
+
+  // -- job logs --------------------------------------------------------------
+  // One stored log per job. The lease holder appends chunks (the Pi hook's
+  // structured transcript, the worker's full stdout/stderr); the stored
+  // text is capped at maxLogBytes with the oldest content dropped first,
+  // so a chatty run can never grow the database without bound.
+
+  getJobLog(jobId: string): { log: string; updatedAt: number } | null {
+    const row = this.db.query("SELECT log, updated_at FROM job_logs WHERE job_id = ?").get(jobId) as
+      | { log: string; updated_at: number }
+      | null;
+    return row ? { log: row.log, updatedAt: row.updated_at } : null;
+  }
+
+  appendJobLog(
+    jobId: string,
+    workerId: string,
+    generation: number,
+    logInput: unknown,
+    sourceInput?: unknown,
+  ): { jobId: string; bytes: number; updatedAt: number } | BrokerError {
+    if (typeof logInput !== "string" || logInput.length === 0) {
+      return err(400, "invalid_log", "log must be a non-empty string");
+    }
+    if (byteLength(logInput) > MAX_LOG_POST_BYTES) {
+      return err(413, "log_too_large", "log exceeds the upload size limit");
+    }
+    const source =
+      typeof sourceInput === "string" && sourceInput.length > 0 && sourceInput.length <= 64
+        ? sourceInput
+        : "worker";
+    return this.transaction(() => {
+      const job = this.getJob(jobId);
+      if (!job) return err(404, "not_found", "job not found");
+      // Same lease ownership check as complete: only the worker that
+      // currently holds the lease, at the current generation, may write.
+      if (job.status !== "leased" || job.workerId !== workerId) {
+        return err(409, "not_leased", "job is not leased by this worker");
+      }
+      if (job.generation !== generation) {
+        return err(409, "stale_generation", "generation no longer current — the lease was taken over");
+      }
+      const now = this.now();
+      const existing = this.getJobLog(jobId);
+      const chunk = `[${source} · ${new Date(now).toISOString()}]\n${logInput}`;
+      const merged = trimLogToCap(existing ? `${existing.log}\n${chunk}` : chunk, this.maxLogBytes);
+      this.db
+        .query(
+          `INSERT INTO job_logs (job_id, log, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(job_id) DO UPDATE SET log = excluded.log, updated_at = excluded.updated_at`,
+        )
+        .run(jobId, merged, now);
+      return { jobId, bytes: byteLength(merged), updatedAt: now };
+    });
   }
 
   // -- submit ----------------------------------------------------------------
