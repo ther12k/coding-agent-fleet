@@ -1,0 +1,16 @@
+[Unit]
+Description=ORBITAL Console (Oracle, monitor-only)
+After=network-online.target
+[Service]
+User=opc
+WorkingDirectory=/home/opc/orbital
+ExecStart=/usr/bin/python3 /home/opc/orbital/orbital.py
+Restart=on-failure
+RestartSec=5
+MemoryMax=300M
+CPUQuota=50%
+NoNewPrivileges=true
+# Hook token dibaca dari /home/opc/orbital/orbital.env (mode 600, TIDAK di repo):
+# ORBITAL_HOOK_TOKEN=<secret>
+[Install]
+WantedBy=multi-user.target
