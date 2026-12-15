@@ -38,6 +38,27 @@ def ci_status(pr):
         return "passed", "CI observed checks: SUCCESS exact-head (required checks belum terverifikasi)" + extra
     return "pending", "CI observed checks: neutral/skipped saja — bukan pass"
 
+def reviewer_gates(name, repo, pr, sc):
+    """Structured SHA-bound reviewer results from scores.json.
+    scores.json key: "owner/repo#PR@full-sha", value {"Dot": 82} or
+    {"Dot": {"score": 82}}. Anything else is ignored, never parsed
+    from free text."""
+    out = []
+    if not isinstance(sc, dict):
+        return out
+    for reviewer, v in sc.items():
+        score = v.get("score") if isinstance(v, dict) else v
+        if not (isinstance(reviewer, str) and reviewer and len(reviewer) <= 40):
+            continue
+        if not (isinstance(score, int) and not isinstance(score, bool) and 0 <= score <= 100):
+            continue
+        out.append({"name": f"{name} #{pr['number']} {reviewer}",
+                    "status": "passed" if score >= 90 else "pending",
+                    "note": f"{reviewer} review terikat head {pr['headRefOid'][:7]} · gate ≥90",
+                    "repo": repo, "pr": pr["number"], "sha": pr["headRefOid"],
+                    "reviewer": reviewer, "score": score})
+    return out
+
 def main():
     scores = {}
     try:
@@ -60,16 +81,16 @@ def main():
             key = f"{repo}#{pr['number']}@{pr['headRefOid']}"  # skor terikat full SHA
             sc = scores.get(key, {})
             note = f"PR #{pr['number']} {pr['title']} · {ci}"
-            if sc:
-                note += " · " + " · ".join(f"{k} {v}" for k, v in sc.items())
             projects.append({"name": name, "thread": pr["headRefName"], "status": st,
                              "note": note, "repo": repo, "pr": pr["number"],
                              "sha": pr["headRefOid"], "url": pr["url"]})
             gates.append({"name": f"{name} #{pr['number']} CI", "status": st,
-                          "note": f"{ci} · head {pr['headRefOid'][:7]}", "repo": repo, "pr": pr["number"]})
+                          "note": f"{ci} · head {pr['headRefOid'][:7]}", "repo": repo,
+                          "pr": pr["number"], "sha": pr["headRefOid"]})
+            gates.extend(reviewer_gates(name, repo, pr, sc))
             transcript.append(f"[{name}] PR #{pr['number']} {pr['title']} — {pr['headRefName']} @ {pr['headRefOid'][:7]} (+{pr['additions']}/-{pr['deletions']}) {ci} {pr['url']}")
             if approval is None:
-                approval = {"repo": repo, "branch": pr["headRefName"], "sha": pr["headRefOid"],
+                approval = {"repo": repo, "pr": pr["number"], "branch": pr["headRefName"], "sha": pr["headRefOid"],
                             "additions": pr["additions"], "deletions": pr["deletions"], "action": "MERGE-GATE",
                             "note": f"PR #{pr['number']} {pr['title']} · {ci} · record-only, gate Dot ≥90 + Rizky tetap berlaku"}
     if approval is None:

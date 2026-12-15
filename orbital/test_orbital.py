@@ -176,5 +176,47 @@ class Dot85Regression(HttpAuthDecision):
         self.assertEqual(st, "passed")
         self.assertIn("observed checks", note); self.assertIn("belum terverifikasi", note)
 
+class Dot82Regression(unittest.TestCase):
+    def test_structured_score_requires_sha_and_reviewer(self):
+        g = {"name": "X #1 Dot", "status": "pending", "repo": "o/r", "pr": 1,
+             "sha": SHA, "reviewer": "Dot", "score": 82}
+        d = orbital.validate_feed(good_feed(gates=[g]))
+        self.assertEqual(d["gates"][0]["score"], 82)
+        self.assertEqual(d["gates"][0]["reviewer"], "Dot")
+        for bad in (dict(g, sha=None), {k: v for k, v in g.items() if k != "sha"},
+                    dict(g, score=101), dict(g, score=True),
+                    {k: v for k, v in g.items() if k != "reviewer"},
+                    dict(g, reviewer="")):
+            bad = {k: v for k, v in bad.items() if v is not None}
+            self.assertIsNone(orbital.validate_feed(good_feed(gates=[bad])), bad)
+    def test_approval_pr_preserved_and_validated(self):
+        f = good_feed(); f["approval"]["pr"] = 7
+        self.assertEqual(orbital.validate_feed(f)["approval"]["pr"], 7)
+        f["approval"]["pr"] = "7"
+        self.assertIsNone(orbital.validate_feed(f))
+    def test_status_host_denominators(self):
+        st = orbital.status()
+        self.assertIn("mem_total_mb", st); self.assertIn("cpu_count", st)
+        self.assertGreaterEqual(st["cpu_count"], 1)
+    def test_collector_structured_reviewer_gates(self):
+        pr = {"number": 3, "headRefOid": SHA}
+        gs = collector.reviewer_gates("X", "o/r", pr, {"Dot": 82, "Astra": {"score": 93},
+                                                       "Bad": "82/100", "Over": 101})
+        self.assertEqual([(g["reviewer"], g["score"], g["status"]) for g in gs],
+                         [("Dot", 82, "pending"), ("Astra", 93, "passed")])
+        self.assertTrue(all(g["sha"] == SHA for g in gs))
+        self.assertEqual(collector.reviewer_gates("X", "o/r", pr, "Dot 82/100"), [])
+    def test_ui_approval_bound_to_selected_and_honest_meters(self):
+        html = orbital.HTML
+        self.assertIn("approvalMatches", html); self.assertIn("renderApproval", html)
+        self.assertIn("Approval queue — project lain", html)
+        self.assertIn("jumpApproval", html)
+        self.assertNotIn("5600", html)
+        self.assertIn("mem_total_mb", html); self.assertIn("cpu_count", html)
+        self.assertIn("skala: total host", html)
+        # score meter structured only: no free-text note regex
+        self.assertNotIn(r"match(/(\d{1,3})", html)
+        self.assertIn("Number.isInteger(g.score)", html)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

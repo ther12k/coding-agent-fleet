@@ -60,7 +60,8 @@ def status():
     out = {"service": "orbital", "mode": "monitor-only", "executor": "OFF",
            "ts": int(time.time()), "uptime_s": int(time.time() - START),
            "load": [round(x, 2) for x in os.getloadavg()],
-           "mem_available_mb": mem.get("MemAvailable"), "swap_free_mb": mem.get("SwapFree"),
+           "mem_available_mb": mem.get("MemAvailable"), "mem_total_mb": mem.get("MemTotal"),
+           "cpu_count": os.cpu_count() or 1, "swap_free_mb": mem.get("SwapFree"),
            "disk_free": disk, "events": list(EVENTS)[-10:],
            "update": "scheduler fallback + POST /hook"}
     svc = os.environ.get("ORBITAL_WATCH_SERVICE", "")
@@ -97,6 +98,14 @@ def _item(d):
     if "sha" in d:
         if not (isinstance(d["sha"], str) and SHA_RE.match(d["sha"])): return None
         o["sha"] = d["sha"]
+    if "score" in d or "reviewer" in d:
+        # Structured SHA-bound reviewer result only; free-text notes never
+        # carry a score meter.
+        if not (isinstance(d.get("score"), int) and not isinstance(d.get("score"), bool)
+                and 0 <= d["score"] <= 100): return None
+        if not _s(d.get("reviewer"), 40) or not d["reviewer"]: return None
+        if not (isinstance(d.get("sha"), str) and SHA_RE.match(d["sha"])): return None
+        o["score"] = d["score"]; o["reviewer"] = d["reviewer"]
     if "url" in d:
         u = d["url"]
         if not (isinstance(u, str) and re.match(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+$", u)):
@@ -127,10 +136,12 @@ def validate_feed(d, now=None):
         if not (isinstance(ap.get("additions"), int) and isinstance(ap.get("deletions"), int)
                 and 0 <= ap["additions"] < 10**7 and 0 <= ap["deletions"] < 10**7): return None
         if "note" in ap and not _s(ap["note"], 500): return None
+        if "pr" in ap and not (isinstance(ap["pr"], int) and 0 < ap["pr"] < 10**7): return None
         ap = {"repo": ap["repo"], "branch": ap["branch"], "sha": ap["sha"],
               "additions": ap["additions"], "deletions": ap["deletions"],
               "diff": f"+{ap['additions']} / -{ap['deletions']}",
               "action": ap["action"], "note": ap.get("note", "")}
+        if "pr" in d["approval"]: ap["pr"] = d["approval"]["pr"]
     total = d.get("pr_total", 0)
     if not isinstance(total, int) or not (0 <= total < 10000): return None
     return {"source": "REAL-FEED", "collected_at": ca, "ts": ca,
@@ -267,7 +278,7 @@ $('projects').innerHTML=ps.length?ps.map(([p,i])=>`<div class="proj ${i===select
 <small>${esc(p.thread||p.repo||'')}</small><small>${esc(p.note||'')}</small>
 ${p.url?`<small><a href="${esc(p.url)}" target="_blank" rel="noopener">Buka PR ↗</a></small>`:''}</div>`).join('')
 :'<div class="empty"><b>Tidak ada project</b>Tidak ada yang cocok dengan filter.</div>';
-document.querySelectorAll('#projects .proj').forEach(el=>{const pick=()=>{selected=+el.dataset.i;renderProjects();renderThread();renderGates();close()};
+document.querySelectorAll('#projects .proj').forEach(el=>{const pick=()=>{selected=+el.dataset.i;renderProjects();renderThread();renderGates();renderApproval();close()};
 el.onclick=e=>{if(e.target.tagName!=='A')pick()};el.onkeydown=e=>{if(e.key==='Enter')pick()}})}
 function renderThread(){const p=selProject(),f=feedCache;
 $('threadTitle').textContent=p?`${p.name}${p.pr?' #'+p.pr:''}`:'Thread';
@@ -281,13 +292,32 @@ $('transcript').innerHTML=tr.length?tr.map(t=>{const s=String(t);
  return `<div class="msg"><div class="avatar">◉</div><div class="bubble"><div class="who">Thread</div>${esc(s).replace(/\(\+(\d+)\/(-\d+)\)/g,'( <span style="color:var(--run)">+$1</span> / <span style="color:var(--fail)">$2</span> )')}</div></div>`}).join('')
 :'<div class="empty"><b>Transcript kosong</b>Belum ada transcript dari feed hook. Panel ini tidak mengarang isi — data tampil saat collector mengirimnya.</div>'}
 function renderGates(){const f=feedCache,p=selProject(),gs=f.gates||[];$('gateCount').textContent=gs.length;
-$('gates').innerHTML=gs.length?gs.map(g=>{const m=String(g.note||'').match(/(\d{1,3})\s*\/\s*100/);
-return `<div class="card ${p&&g.repo===p.repo&&g.pr===p.pr?'hl':''}"><div class="row"><b>${esc(g.name)}</b>${m?`<span class="score">${esc(m[1])}<small class="mut">/100</small></span>`:stHtml(g.status)}</div>
-${m?stHtml(g.status):''}<span class="gateNote">${esc(g.note||'')}</span>
-${g.sha?`<span class="gateNote" style="font-family:monospace">${esc(g.sha.slice(0,12))}</span>`:''}</div>`}).join('')
+$('gates').innerHTML=gs.length?gs.map(g=>{
+const scored=Number.isInteger(g.score)&&g.score>=0&&g.score<=100&&typeof g.sha==='string'&&/^[0-9a-f]{40}$/.test(g.sha)&&g.reviewer;
+return `<div class="card ${p&&g.repo===p.repo&&g.pr===p.pr?'hl':''}"><div class="row"><b>${esc(g.name)}</b>${scored?`<span class="score">${g.score}<small class="mut">/100</small></span>`:stHtml(g.status)}</div>
+${scored?`<div class="meter" role="img" aria-label="Skor ${esc(g.reviewer)} ${g.score} dari 100"><i style="width:${g.score}%"></i></div>${stHtml(g.status)}<span class="gateNote">${esc(g.reviewer)} · terikat SHA ${esc(g.sha.slice(0,12))}</span>`:''}
+<span class="gateNote">${esc(g.note||'')}</span>
+${g.sha&&!scored?`<span class="gateNote" style="font-family:monospace">${esc(g.sha.slice(0,12))}</span>`:''}</div>`}).join('')
 :'<div class="empty"><b>Tidak ada gate aktif</b>Gate Gemini / Dot / CI tampil di sini dari feed nyata.</div>'}
-function meter(label,val,max,unit){const pct=max?Math.max(0,Math.min(100,Math.round(val/max*100))):0;
-return `<div class="card"><div class="row"><span class="mut">${esc(label)}</span><b>${esc(val)} ${esc(unit)}</b></div><div class="meter"><i style="width:${pct}%"></i></div></div>`}
+function meter(label,val,max,unit,scale){const pct=max&&isFinite(val)?Math.max(0,Math.min(100,Math.round(val/max*100))):0;
+return `<div class="card"><div class="row"><span class="mut">${esc(label)}</span><b>${esc(val)} ${esc(unit)}</b></div><div class="meter"><i style="width:${pct}%"></i></div><span class="gateNote">${esc(scale||'')}</span></div>`}
+function approvalMatches(ap,p){return !!ap&&!!p&&ap.repo===p.repo&&ap.sha===p.sha&&(!ap.pr||!p.pr||ap.pr===p.pr)}
+function renderApproval(){const f=feedCache;if(!f)return;const ap=approval,p=selProject();
+const match=approvalMatches(ap,p),fresh=f.state==='FRESH',can=!!ap&&fresh&&match;
+const dk=approvalKey(ap),drec=decisions[dk];
+$('approveBtn').disabled=$('rejectBtn').disabled=!can||!!drec;
+const warn=document.querySelector('#approvalCard .warn');
+if(warn)warn.textContent=ap&&!match?'◷ Approval queue — project lain (nonaktif di thread ini)':'⚠ Approval required — record-only';
+if(drec&&drec.state==='done'){$('decisionState').className='st '+(drec.v==='approve'?'passed':'failed');$('decisionState').textContent=(drec.v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+drec.id}
+else if(drec)$('decisionState').textContent='◷ Mencatat…';
+else if(!can)$('decisionState').textContent='○ Keputusan nonaktif: '+(f.source==='MISSING'?'feed belum ada (MISSING)':f.source==='INVALID'?'feed rusak (INVALID)':!fresh?'feed '+(f.state||'stale'):!ap?'tidak ada approval menunggu':'approval ini milik '+(ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' @ '+(ap.sha||'').slice(0,12)+' — pilih thread itu untuk memutuskan');
+else $('decisionState').textContent='◷ Pending — cocok dengan thread terpilih';
+const jump=ap&&!match?(f.projects||[]).findIndex(x=>approvalMatches(ap,x)):-1;
+$('approvalBody').innerHTML=ap?[['Repo',ap.repo],['PR',ap.pr?'#'+ap.pr:'-'],['Branch',ap.branch],['SHA',ap.sha],['Diff',ap.diff],['Action',ap.action]]
+.map(([k,v])=>`<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>`).join('')+`<small class="mut">${esc(ap.note||'')}</small>`
++(jump>=0?`<div class="actions"><button id="jumpApproval">Buka thread approval ini</button></div>`:'')
+:'<div class="empty"><b>Tidak ada approval menunggu</b>Approval nyata tampil terikat repo, branch, full SHA, dan diff.</div>';
+const jb=$('jumpApproval');if(jb)jb.onclick=()=>{selected=jump;renderProjects();renderThread();renderGates();renderApproval()}}
 async function load(){let s,f;
 try{const rs=await Promise.all([authFetch('/api/status'),authFetch('/api/feed')]);
 if(rs.some(r=>!r.ok))throw new Error(rs.map(r=>r.status).join('/'));
@@ -301,17 +331,9 @@ $('feedNote').textContent=f.source==='MISSING'?'Feed belum pernah masuk (MISSING
 :'Feed nyata dari hook'+(f.pr_total!==undefined?' · '+f.pr_total+' PR terbuka':'')+' · '+(f.ts?new Date(f.ts*1000).toLocaleString('id-ID')+' WIB':'-')+(stale?' · STALE >30m':'');
 feedCache=f;if(!feedCache._sel){const i=(f.projects||[]).findIndex(x=>x.pr);selected=i>=0?i:0;feedCache._sel=1}if(selected>=(f.projects||[]).length)selected=0;
 renderProjects();renderThread();renderGates();
-approval=f.approval;const can=!!approval&&f.state==='FRESH';
-const dk=approvalKey(approval),drec=decisions[dk];
-$('approveBtn').disabled=$('rejectBtn').disabled=!can||!!drec;
-if(drec&&drec.state==='done'){$('decisionState').className='st '+(drec.v==='approve'?'passed':'failed');$('decisionState').textContent=(drec.v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+drec.id}
-else if(drec)$('decisionState').textContent='◷ Mencatat…';
-if(!can)$('decisionState').textContent='○ Keputusan nonaktif: '+(f.source==='MISSING'?'feed belum ada (MISSING)':f.source==='INVALID'?'feed rusak (INVALID)':f.state!=='FRESH'?'feed '+(f.state||'stale'):'tidak ada approval menunggu');
-$('approvalBody').innerHTML=approval?[['Repo',approval.repo],['Branch',approval.branch],['SHA',approval.sha],['Diff',approval.diff],['Action',approval.action]]
-.map(([k,v])=>`<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>`).join('')+`<small class="mut">${esc(approval.note||'')}</small>`
-:'<div class="empty"><b>Tidak ada approval menunggu</b>Approval nyata tampil terikat repo, branch, full SHA, dan diff.</div>';
+approval=f.approval;renderApproval();
 const mem=s.mem_available_mb||0;
-$('fleet').innerHTML=meter('RAM available',mem,5600,'MB')+meter('Load 1m',(s.load||[])[0]??'-',2,'')
+$('fleet').innerHTML=meter('RAM available',mem,s.mem_total_mb||0,'MB',s.mem_total_mb?'skala: total host '+s.mem_total_mb+' MB':'skala tidak tersedia dari host')+meter('Load 1m',(s.load||[])[0]??'-',s.cpu_count||0,'',s.cpu_count?'skala: '+s.cpu_count+' CPU host':'skala CPU tidak tersedia')
 +[['Load 1/5/15',(s.load||[]).join(' / ')],['Swap free',(s.swap_free_mb??'-')+' MB'],['Disk free',s.disk_free],
 ['Watch service',(s.watch_service||'-')+' · '+(s.watch_state||'-')],['Watch HTTP',s.watch_http||'-'],
 ['Executor',s.executor],['Uptime',Math.floor((s.uptime_s||0)/60)+' mnt']]
@@ -320,7 +342,7 @@ $('containers').innerHTML=(s.containers&&s.containers.length)?s.containers.map(c
 const name=String(c).split(' ')[0],rest=String(c).slice(name.length);
 return `<div class="card"><div class="row"><b>${esc(name)}</b><span class="st running">● Up</span></div><span class="gateNote">${esc(rest.trim())}</span></div>`}).join('')
 :'<div class="empty"><b>Tidak ada container</b>atau sumber container nonaktif.</div>'}
-async function decide(v){const ap=approval,k=approvalKey(ap);if(!ap||decisions[k])return;decisions[k]={state:'pending',v};
+async function decide(v){const ap=approval,k=approvalKey(ap);if(!ap||decisions[k]||!approvalMatches(ap,selProject()))return;decisions[k]={state:'pending',v};
 $('approveBtn').disabled=$('rejectBtn').disabled=true;$('decisionState').textContent='◷ Mencatat…';
 try{const r=await authFetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({decision:v,repo:ap.repo,branch:ap.branch,sha:ap.sha,action:ap.action,additions:ap.additions,deletions:ap.deletions})});
