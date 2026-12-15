@@ -13,7 +13,8 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 FEED = os.path.join(BASE, "feed.json")
 DECISIONS = os.path.join(BASE, "decisions.json")
 LOCK = threading.Lock()
-SEM = threading.BoundedSemaphore(16)
+MAX_CONN = 16
+CONN_SEM = threading.BoundedSemaphore(MAX_CONN)  # active connections, acquired pre-thread
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 STATUSES = {"running", "passed", "pending", "failed", "stale", "offline"}
@@ -302,16 +303,20 @@ ${g.sha&&!scored?`<span class="gateNote" style="font-family:monospace">${esc(g.s
 function meter(label,val,max,unit,scale){const pct=max&&isFinite(val)?Math.max(0,Math.min(100,Math.round(val/max*100))):0;
 return `<div class="card"><div class="row"><span class="mut">${esc(label)}</span><b>${esc(val)} ${esc(unit)}</b></div><div class="meter"><i style="width:${pct}%"></i></div><span class="gateNote">${esc(scale||'')}</span></div>`}
 function approvalMatches(ap,p){return !!ap&&!!p&&ap.repo===p.repo&&ap.sha===p.sha&&(!ap.pr||!p.pr||ap.pr===p.pr)}
+function receiptView(drec,can,reason){ // pure: class+text always derived from THIS approval key's saved state
+if(drec&&drec.state==='done')return{cls:'st '+(drec.v==='approve'?'passed':'failed'),text:(drec.v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+drec.id};
+if(drec)return{cls:'st pending',text:'◷ Mencatat…'};
+if(!can)return{cls:'st offline',text:'○ Keputusan nonaktif: '+reason};
+return{cls:'st pending',text:'◷ Pending — cocok dengan thread terpilih'}}
 function renderApproval(){const f=feedCache;if(!f)return;const ap=approval,p=selProject();
 const match=approvalMatches(ap,p),fresh=f.state==='FRESH',can=!!ap&&fresh&&match;
 const dk=approvalKey(ap),drec=decisions[dk];
 $('approveBtn').disabled=$('rejectBtn').disabled=!can||!!drec;
 const warn=document.querySelector('#approvalCard .warn');
 if(warn)warn.textContent=ap&&!match?'◷ Approval queue — project lain (nonaktif di thread ini)':'⚠ Approval required — record-only';
-if(drec&&drec.state==='done'){$('decisionState').className='st '+(drec.v==='approve'?'passed':'failed');$('decisionState').textContent=(drec.v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+drec.id}
-else if(drec)$('decisionState').textContent='◷ Mencatat…';
-else if(!can)$('decisionState').textContent='○ Keputusan nonaktif: '+(f.source==='MISSING'?'feed belum ada (MISSING)':f.source==='INVALID'?'feed rusak (INVALID)':!fresh?'feed '+(f.state||'stale'):!ap?'tidak ada approval menunggu':'approval ini milik '+(ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' @ '+(ap.sha||'').slice(0,12)+' — pilih thread itu untuk memutuskan');
-else $('decisionState').textContent='◷ Pending — cocok dengan thread terpilih';
+const reason=f.source==='MISSING'?'feed belum ada (MISSING)':f.source==='INVALID'?'feed rusak (INVALID)':!fresh?'feed '+(f.state||'stale'):!ap?'tidak ada approval menunggu':'approval ini milik '+(ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' @ '+(ap.sha||'').slice(0,12)+' — pilih thread itu untuk memutuskan';
+const rv=receiptView(drec,can,reason); // no saved state for new key -> receipt cleared to pending/offline
+$('decisionState').className=rv.cls;$('decisionState').textContent=rv.text;
 const jump=ap&&!match?(f.projects||[]).findIndex(x=>approvalMatches(ap,x)):-1;
 $('approvalBody').innerHTML=ap?[['Repo',ap.repo],['PR',ap.pr?'#'+ap.pr:'-'],['Branch',ap.branch],['SHA',ap.sha],['Diff',ap.diff],['Action',ap.action]]
 .map(([k,v])=>`<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>`).join('')+`<small class="mut">${esc(ap.note||'')}</small>`
@@ -343,7 +348,7 @@ const name=String(c).split(' ')[0],rest=String(c).slice(name.length);
 return `<div class="card"><div class="row"><b>${esc(name)}</b><span class="st running">● Up</span></div><span class="gateNote">${esc(rest.trim())}</span></div>`}).join('')
 :'<div class="empty"><b>Tidak ada container</b>atau sumber container nonaktif.</div>'}
 async function decide(v){const ap=approval,k=approvalKey(ap);if(!ap||decisions[k]||!approvalMatches(ap,selProject()))return;decisions[k]={state:'pending',v};
-$('approveBtn').disabled=$('rejectBtn').disabled=true;$('decisionState').textContent='◷ Mencatat…';
+$('approveBtn').disabled=$('rejectBtn').disabled=true;$('decisionState').className='st pending';$('decisionState').textContent='◷ Mencatat…';
 try{const r=await authFetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({decision:v,repo:ap.repo,branch:ap.branch,sha:ap.sha,action:ap.action,additions:ap.additions,deletions:ap.deletions})});
 if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
@@ -351,7 +356,7 @@ decisions[k]={state:'done',v,id:d.id};
 if(approvalKey(approval)===k){$('decisionState').className='st '+(v==='approve'?'passed':'failed');
 $('decisionState').textContent=(v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+d.id}}
 catch(e){delete decisions[k];if(approvalKey(approval)===k){$('approveBtn').disabled=$('rejectBtn').disabled=false;
-$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi'}}}
+$('decisionState').className='st failed';$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi'}}}
 $('approveBtn').onclick=()=>decide('approve');$('rejectBtn').onclick=()=>decide('reject');
 $('opToken').value=opTok();$('opToken').onchange=e=>{sessionStorage.setItem('orbitalOp',e.target.value);load()};
 $('refresh').onclick=load;$('filter').oninput=()=>feedCache&&renderProjects();
@@ -378,28 +383,18 @@ class H(BaseHTTPRequestHandler):
     def _operator(self):
         return _authed(self.headers.get("X-Orbital-Operator"), OPERATOR_TOKEN)
     def do_GET(self):
-        if not SEM.acquire(blocking=False):
-            return self.sendb(503, '{"error":"busy"}')
-        try:
-            if self.path == "/healthz":
-                self.sendb(200, json.dumps({"ok": True, "executor": "OFF"}))
-            elif self.path == "/":
-                self.sendb(200, HTML, "text/html; charset=utf-8")
-            elif self.path in ("/api/status", "/api/feed"):
-                if not self._operator():
-                    return self.sendb(401, '{"error":"operator auth required"}')
-                self.sendb(200, json.dumps(status() if self.path.endswith("status") else feed()))
-            else:
-                self.sendb(404, '{"error":"not found"}')
-        finally:
-            SEM.release()
+        if self.path == "/healthz":
+            self.sendb(200, json.dumps({"ok": True, "executor": "OFF"}))
+        elif self.path == "/":
+            self.sendb(200, HTML, "text/html; charset=utf-8")
+        elif self.path in ("/api/status", "/api/feed"):
+            if not self._operator():
+                return self.sendb(401, '{"error":"operator auth required"}')
+            self.sendb(200, json.dumps(status() if self.path.endswith("status") else feed()))
+        else:
+            self.sendb(404, '{"error":"not found"}')
     def do_POST(self):
-        if not SEM.acquire(blocking=False):
-            return self.sendb(503, '{"error":"busy"}')
-        try:
-            self._post()
-        finally:
-            SEM.release()
+        self._post()
     def _post(self):
         # Authenticate BEFORE reading any body (unauth slow-body DoS guard).
         if self.path == "/hook":
@@ -477,8 +472,33 @@ class H(BaseHTTPRequestHandler):
             return self.sendb(200, json.dumps({"ok": True, "id": rec["id"], "executed": False}))
         self.sendb(404, '{"error":"not found"}')
 
+class Server(ThreadingHTTPServer):
+    """Bound ACTIVE connections before any handler thread is spawned.
+
+    request_queue_size only caps the listen backlog; the semaphore is
+    acquired in process_request (accept loop) and released when the
+    handler thread finishes, so at most MAX_CONN handler threads exist.
+    Excess connections are closed immediately, never queued into threads.
+    Tailnet-only bind (127.0.0.1) is unchanged."""
+    daemon_threads = True
+    request_queue_size = 32
+    def process_request(self, request, client_address):
+        if not CONN_SEM.acquire(blocking=False):
+            try: request.close()
+            except Exception: pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            CONN_SEM.release(); raise
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            CONN_SEM.release()
+
+def make_server(port=PORT):
+    return Server(("127.0.0.1", port), H)
+
 if __name__ == "__main__":
-    class Server(ThreadingHTTPServer):
-        daemon_threads = True
-        request_queue_size = 32
-    Server(("127.0.0.1", PORT), H).serve_forever()
+    make_server().serve_forever()

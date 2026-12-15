@@ -218,5 +218,67 @@ class Dot82Regression(unittest.TestCase):
         self.assertNotIn(r"match(/(\d{1,3})", html)
         self.assertIn("Number.isInteger(g.score)", html)
 
+class Dot88Regression(unittest.TestCase):
+    def test_receipt_cleared_for_new_approval_key_two_prs(self):
+        # Exercise selection+refresh across two PRs in node: receipt class/text
+        # must derive only from the selected approval key's saved state.
+        import re, shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        key_fn = re.search(r"const approvalKey=.*?;", html).group(0)
+        view_fn = html[html.index("function receiptView"):html.index("function renderApproval")]
+        script = key_fn + view_fn + """
+const decisions={};
+const apA={repo:'o/r',branch:'feat/a',sha:'a'.repeat(40),action:'MERGE-GATE',additions:3,deletions:1};
+const apB={repo:'o/r',branch:'feat/b',sha:'b'.repeat(40),action:'MERGE-GATE',additions:5,deletions:2};
+decisions[approvalKey(apA)]={state:'done',v:'approve',id:'rec-a'};
+const show=(ap,can)=>receiptView(decisions[approvalKey(ap)],can,'milik project lain');
+let out=[show(apA,true),show(apB,true),show(apB,true),show(apA,true),show(apB,false)];
+console.log(JSON.stringify(out));"""
+        r = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out[0]["cls"], "st passed"); self.assertIn("rec-a", out[0]["text"])
+        # switch to PR B (no saved state) + refresh: receipt cleared, no leak
+        for v in out[1:3]:
+            self.assertEqual(v["cls"], "st pending")
+            self.assertNotIn("Approved", v["text"]); self.assertNotIn("rec-a", v["text"])
+        self.assertEqual(out[3]["cls"], "st passed")   # back to A restores its receipt
+        self.assertEqual(out[4]["cls"], "st offline")  # B not decidable: offline, cleared
+        self.assertNotIn("rec-a", out[4]["text"])
+        # renderApproval always assigns both class and text from receiptView
+        self.assertIn("$('decisionState').className=rv.cls;$('decisionState').textContent=rv.text", html)
+
+    def test_active_connection_bound_before_handler_thread(self):
+        # Exhaust the connection semaphore: excess connection is closed in
+        # process_request, no handler thread spawned, no response served.
+        import socket, threading
+        srv = orbital.make_server(0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
+        acquired = 0
+        try:
+            while orbital.CONN_SEM.acquire(blocking=False):
+                acquired += 1
+            self.assertEqual(acquired, orbital.MAX_CONN)
+            before = threading.active_count()
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+                c.settimeout(5)
+                c.sendall(b"GET /healthz HTTP/1.0\r\n\r\n")
+                try:
+                    data = c.recv(4096)
+                except ConnectionResetError:
+                    data = b""  # reset == closed pre-handler, no response
+                self.assertEqual(data, b"")
+            self.assertLessEqual(threading.active_count(), before + 1)
+        finally:
+            for _ in range(acquired): orbital.CONN_SEM.release()
+        # bound released -> normal request served again
+        import urllib.request
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as resp:
+            self.assertEqual(json.loads(resp.read()), {"ok": True, "executor": "OFF"})
+        srv.shutdown()
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
