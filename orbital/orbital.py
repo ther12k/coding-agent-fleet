@@ -94,7 +94,7 @@ def _item(d):
         if not (isinstance(d["repo"], str) and REPO_RE.match(d["repo"])): return None
         o["repo"] = d["repo"]
     if "pr" in d:
-        if not isinstance(d["pr"], int) or not (0 < d["pr"] < 10**7): return None
+        if not isinstance(d["pr"], int) or isinstance(d["pr"], bool) or not (0 < d["pr"] < 10**7): return None
         o["pr"] = d["pr"]
     if "sha" in d:
         if not (isinstance(d["sha"], str) and SHA_RE.match(d["sha"])): return None
@@ -137,12 +137,14 @@ def validate_feed(d, now=None):
         if not (isinstance(ap.get("additions"), int) and isinstance(ap.get("deletions"), int)
                 and 0 <= ap["additions"] < 10**7 and 0 <= ap["deletions"] < 10**7): return None
         if "note" in ap and not _s(ap["note"], 500): return None
-        if "pr" in ap and not (isinstance(ap["pr"], int) and 0 < ap["pr"] < 10**7): return None
-        ap = {"repo": ap["repo"], "branch": ap["branch"], "sha": ap["sha"],
+        # PR identity is mandatory: a feed without a verified positive PR
+        # number carries no decidable approval (decisions disabled).
+        if not (isinstance(ap.get("pr"), int) and not isinstance(ap.get("pr"), bool)
+                and 0 < ap["pr"] < 10**7): return None
+        ap = {"repo": ap["repo"], "pr": ap["pr"], "branch": ap["branch"], "sha": ap["sha"],
               "additions": ap["additions"], "deletions": ap["deletions"],
               "diff": f"+{ap['additions']} / -{ap['deletions']}",
               "action": ap["action"], "note": ap.get("note", "")}
-        if "pr" in d["approval"]: ap["pr"] = d["approval"]["pr"]
     total = d.get("pr_total", 0)
     if not isinstance(total, int) or not (0 <= total < 10000): return None
     return {"source": "REAL-FEED", "collected_at": ca, "ts": ca,
@@ -265,7 +267,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",
 <script>
 const $=id=>document.getElementById(id),icon={running:'● Running',passed:'✓ Passed',pending:'◷ Pending',failed:'× Failed',stale:'◴ Stale',offline:'○ Offline'};
 let approval=null,decisions={},feedCache=null,selected=0;
-const approvalKey=a=>a?[a.repo,a.branch,a.sha,a.action,a.additions,a.deletions].join('|'):'';
+const approvalKey=a=>a?[a.repo,a.pr,a.branch,a.sha,a.action,a.additions,a.deletions].join('|'):'';
 const opTok=()=>sessionStorage.getItem('orbitalOp')||'';
 const authFetch=(u,o={})=>fetch(u,{...o,headers:{...(o.headers||{}),'X-Orbital-Operator':opTok()}});
 const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -302,7 +304,7 @@ ${g.sha&&!scored?`<span class="gateNote" style="font-family:monospace">${esc(g.s
 :'<div class="empty"><b>Tidak ada gate aktif</b>Gate Gemini / Dot / CI tampil di sini dari feed nyata.</div>'}
 function meter(label,val,max,unit,scale){const pct=max&&isFinite(val)?Math.max(0,Math.min(100,Math.round(val/max*100))):0;
 return `<div class="card"><div class="row"><span class="mut">${esc(label)}</span><b>${esc(val)} ${esc(unit)}</b></div><div class="meter"><i style="width:${pct}%"></i></div><span class="gateNote">${esc(scale||'')}</span></div>`}
-function approvalMatches(ap,p){return !!ap&&!!p&&ap.repo===p.repo&&ap.sha===p.sha&&(!ap.pr||!p.pr||ap.pr===p.pr)}
+function approvalMatches(ap,p){return !!ap&&!!p&&Number.isInteger(ap.pr)&&ap.pr>0&&Number.isInteger(p.pr)&&p.pr>0&&ap.repo===p.repo&&ap.pr===p.pr&&ap.sha===p.sha}
 function receiptView(drec,can,reason){ // pure: class+text always derived from THIS approval key's saved state
 if(drec&&drec.state==='done')return{cls:'st '+(drec.v==='approve'?'passed':'failed'),text:(drec.v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+drec.id};
 if(drec)return{cls:'st pending',text:'◷ Mencatat…'};
@@ -350,7 +352,7 @@ return `<div class="card"><div class="row"><b>${esc(name)}</b><span class="st ru
 async function decide(v){const ap=approval,k=approvalKey(ap);if(!ap||decisions[k]||!approvalMatches(ap,selProject()))return;decisions[k]={state:'pending',v};
 $('approveBtn').disabled=$('rejectBtn').disabled=true;$('decisionState').className='st pending';$('decisionState').textContent='◷ Mencatat…';
 try{const r=await authFetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({decision:v,repo:ap.repo,branch:ap.branch,sha:ap.sha,action:ap.action,additions:ap.additions,deletions:ap.deletions})});
+body:JSON.stringify({decision:v,repo:ap.repo,pr:ap.pr,branch:ap.branch,sha:ap.sha,action:ap.action,additions:ap.additions,deletions:ap.deletions})});
 if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
 decisions[k]={state:'done',v,id:d.id};
 if(approvalKey(approval)===k){$('decisionState').className='st '+(v==='approve'?'passed':'failed');
@@ -444,7 +446,7 @@ class H(BaseHTTPRequestHandler):
                 ap = f.get("approval")
                 if f.get("source") != "REAL-FEED" or f.get("state") != "FRESH" or not ap:
                     return self.sendb(409, '{"error":"no fresh server-held approval"}')
-                want = {"repo": ap["repo"], "branch": ap["branch"], "sha": ap["sha"],
+                want = {"repo": ap["repo"], "pr": ap["pr"], "branch": ap["branch"], "sha": ap["sha"],
                         "action": ap["action"], "additions": ap["additions"],
                         "deletions": ap["deletions"]}
                 if any(d.get(k) != v for k, v in want.items()):

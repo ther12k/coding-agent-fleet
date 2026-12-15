@@ -14,7 +14,7 @@ def good_feed(**kw):
                        "sha": SHA, "url": "https://github.com/o/r/pull/1",
                        "note": "<script>alert(1)</script>"}],
          "gates": [], "transcript": ["hi"],
-         "approval": {"repo": "o/r", "branch": "feat/x", "sha": SHA,
+         "approval": {"repo": "o/r", "pr": 1, "branch": "feat/x", "sha": SHA,
                       "additions": 3, "deletions": 1, "action": "MERGE-GATE"}}
     d.update(kw); return d
 
@@ -88,7 +88,7 @@ class HttpAuthDecision(unittest.TestCase):
         self.assertEqual(code, 200)
         op = {"X-Orbital-Operator": "op-test"}
         self.assertEqual(self.req("GET", "/api/feed", headers=op)[0], 200)
-        dec = {"decision": "approve", "repo": "o/r", "branch": "feat/x", "sha": SHA,
+        dec = {"decision": "approve", "repo": "o/r", "pr": 1, "branch": "feat/x", "sha": SHA,
                "action": "MERGE-GATE", "additions": 3, "deletions": 1}
         stale = dict(dec, sha="b" * 40)
         self.assertEqual(self.req("POST", "/api/decision", stale, op)[0], 409)
@@ -102,7 +102,7 @@ class HttpAuthDecision(unittest.TestCase):
         self.req("POST", "/hook", good_feed(collected_at=int(time.time()) - 3600),
                  {"Authorization": "Bearer hook-test"})
         op = {"X-Orbital-Operator": "op-test"}
-        dec = {"decision": "reject", "repo": "o/r", "branch": "feat/x", "sha": SHA,
+        dec = {"decision": "reject", "repo": "o/r", "pr": 1, "branch": "feat/x", "sha": SHA,
                "action": "MERGE-GATE", "additions": 3, "deletions": 1}
         self.assertEqual(self.req("POST", "/api/decision", dec, op)[0], 409)
     def test_rendering_safety_hooks_present(self):
@@ -125,7 +125,7 @@ class Dot85Regression(HttpAuthDecision):
             except Exception: pass
         self.op = {"X-Orbital-Operator": "op-test"}
         self.hook = {"Authorization": "Bearer hook-test"}
-        self.dec = {"decision": "approve", "repo": "o/r", "branch": "feat/x",
+        self.dec = {"decision": "approve", "repo": "o/r", "pr": 1, "branch": "feat/x",
                     "sha": SHA, "action": "MERGE-GATE", "additions": 3, "deletions": 1}
     def test_conflicting_outcome_rejected_same_outcome_deduped(self):
         self.assertEqual(self.req("POST", "/hook", good_feed(), self.hook)[0], 200)
@@ -192,7 +192,10 @@ class Dot82Regression(unittest.TestCase):
     def test_approval_pr_preserved_and_validated(self):
         f = good_feed(); f["approval"]["pr"] = 7
         self.assertEqual(orbital.validate_feed(f)["approval"]["pr"], 7)
-        f["approval"]["pr"] = "7"
+        for bad in ("7", 0, -1, True, None):
+            f["approval"]["pr"] = bad
+            self.assertIsNone(orbital.validate_feed(f), bad)
+        del f["approval"]["pr"]  # missing PR: no decidable approval
         self.assertIsNone(orbital.validate_feed(f))
     def test_status_host_denominators(self):
         st = orbital.status()
@@ -230,8 +233,8 @@ class Dot88Regression(unittest.TestCase):
         view_fn = html[html.index("function receiptView"):html.index("function renderApproval")]
         script = key_fn + view_fn + """
 const decisions={};
-const apA={repo:'o/r',branch:'feat/a',sha:'a'.repeat(40),action:'MERGE-GATE',additions:3,deletions:1};
-const apB={repo:'o/r',branch:'feat/b',sha:'b'.repeat(40),action:'MERGE-GATE',additions:5,deletions:2};
+const apA={repo:'o/r',pr:1,branch:'feat/a',sha:'a'.repeat(40),action:'MERGE-GATE',additions:3,deletions:1};
+const apB={repo:'o/r',pr:2,branch:'feat/b',sha:'b'.repeat(40),action:'MERGE-GATE',additions:5,deletions:2};
 decisions[approvalKey(apA)]={state:'done',v:'approve',id:'rec-a'};
 const show=(ap,can)=>receiptView(decisions[approvalKey(ap)],can,'milik project lain');
 let out=[show(apA,true),show(apB,true),show(apB,true),show(apA,true),show(apB,false)];
@@ -279,6 +282,56 @@ console.log(JSON.stringify(out));"""
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as resp:
             self.assertEqual(json.loads(resp.read()), {"ok": True, "executor": "OFF"})
         srv.shutdown()
+
+class Dot89Regression(HttpAuthDecision):
+    def setUp(self):
+        for f in (orbital.FEED, orbital.DECISIONS):
+            try: os.remove(f)
+            except Exception: pass
+        self.op = {"X-Orbital-Operator": "op-test"}
+        self.hook = {"Authorization": "Bearer hook-test"}
+        self.dec = {"decision": "approve", "repo": "o/r", "pr": 1, "branch": "feat/x",
+                    "sha": SHA, "action": "MERGE-GATE", "additions": 3, "deletions": 1}
+    def test_decision_requires_exact_pr_identity(self):
+        self.assertEqual(self.req("POST", "/hook", good_feed(), self.hook)[0], 200)
+        missing = {k: v for k, v in self.dec.items() if k != "pr"}
+        self.assertEqual(self.req("POST", "/api/decision", missing, self.op)[0], 409)
+        self.assertEqual(self.req("POST", "/api/decision", dict(self.dec, pr=2), self.op)[0], 409)
+        self.assertEqual(self.req("POST", "/api/decision", dict(self.dec, pr="1"), self.op)[0], 409)
+        self.assertFalse(os.path.exists(orbital.DECISIONS))
+        code, body = self.req("POST", "/api/decision", self.dec, self.op)
+        self.assertEqual((code, body["executed"]), (200, False))
+        saved = json.load(open(orbital.DECISIONS))
+        self.assertEqual(saved[0]["pr"], 1)  # PR in server identity/dedupe record
+        code, body2 = self.req("POST", "/api/decision", self.dec, self.op)
+        self.assertTrue(body2.get("deduped"))
+    def test_feed_without_pr_rejected_decisions_disabled(self):
+        f = good_feed(); del f["approval"]["pr"]
+        self.assertEqual(self.req("POST", "/hook", f, self.hook)[0], 400)
+        code, body = self.req("GET", "/api/feed", headers=self.op)
+        self.assertEqual(body["source"], "MISSING")  # nothing fresh stored
+        self.assertEqual(self.req("POST", "/api/decision", self.dec, self.op)[0], 409)
+    def test_ui_strict_pr_match_two_identities_and_missing(self):
+        import re, shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        self.assertIn("pr:ap.pr", html)  # decision payload carries PR
+        key_fn = re.search(r"const approvalKey=.*?;", html).group(0)
+        match_fn = html[html.index("function approvalMatches"):html.index("function receiptView")]
+        script = key_fn + match_fn + """
+const ap={repo:'o/r',pr:1,branch:'feat/x',sha:'a'.repeat(40),action:'MERGE-GATE',additions:3,deletions:1};
+const p1={repo:'o/r',pr:1,sha:'a'.repeat(40)}, p2={repo:'o/r',pr:2,sha:'a'.repeat(40)};
+const pNo={repo:'o/r',sha:'a'.repeat(40)}, apNo={repo:'o/r',branch:'feat/x',sha:'a'.repeat(40),action:'MERGE-GATE',additions:3,deletions:1};
+let out=[approvalMatches(ap,p1),approvalMatches(ap,p2),approvalMatches(ap,pNo),
+approvalMatches(apNo,p1),approvalMatches(apNo,pNo),
+approvalKey(ap)===approvalKey({...ap,pr:2})];
+console.log(JSON.stringify(out));"""
+        r = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # only exact repo+PR+SHA matches; missing PR either side never matches;
+        # different PR -> different approval/dedupe key
+        self.assertEqual(json.loads(r.stdout), [True, False, False, False, False, False])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
