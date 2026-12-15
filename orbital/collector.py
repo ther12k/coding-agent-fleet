@@ -27,16 +27,16 @@ def ci_status(pr):
     """Missing/neutral/skipped checks are never a pass; pass needs >=1 SUCCESS."""
     checks = pr.get("statusCheckRollup") or []
     if not checks:
-        return "offline", "CI: missing — tidak ada checks (bukan pass)"
+        return "offline", "CI observed checks: missing — tidak ada checks (bukan pass)"
     states = [str(c.get("conclusion") or c.get("state") or c.get("status") or "").upper() for c in checks]
     if any(s in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED") for s in states):
-        return "failed", "CI: gagal"
+        return "failed", "CI observed checks: gagal"
     if any(s in ("PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "") for s in states):
-        return "running", "CI: berjalan"
+        return "running", "CI observed checks: berjalan"
     if "SUCCESS" in states and all(s in ("SUCCESS", "NEUTRAL", "SKIPPED") for s in states):
         extra = " (+neutral/skipped)" if any(s in ("NEUTRAL", "SKIPPED") for s in states) else ""
-        return "passed", "CI: lulus exact-head" + extra
-    return "pending", "CI: neutral/skipped saja — bukan pass"
+        return "passed", "CI observed checks: SUCCESS exact-head (required checks belum terverifikasi)" + extra
+    return "pending", "CI observed checks: neutral/skipped saja — bukan pass"
 
 def main():
     scores = {}

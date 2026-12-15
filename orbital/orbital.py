@@ -139,7 +139,7 @@ def validate_feed(d, now=None):
 
 def feed_state(d, now=None):
     now = int(now or time.time())
-    if not d or d.get("source") == "SAMPLE": return "SAMPLE"
+    if not d or d.get("source") in ("MISSING", "INVALID"): return "OFFLINE"
     age = now - int(d.get("collected_at", 0))
     return "FRESH" if age <= FEED_MAX_AGE else "STALE"
 
@@ -149,27 +149,13 @@ def atomic_write(path, obj):
         json.dump(obj, f); f.flush(); os.fsync(f.fileno())
     os.replace(tmp, path)
 
-SAMPLE_FEED = {
-  "source": "SAMPLE", "ts": None, "collected_at": None,
-  "projects": [
-    {"name": "Luma", "thread": "session resumption", "status": "passed", "note": "PR #7 merged+deployed (sample)"},
-    {"name": "bikinpakeai", "thread": "M3 handoff", "status": "pending", "note": "di thread sendiri (sample)"},
-    {"name": "Velqu", "thread": "Rust via CI/registry", "status": "running", "note": "sample"},
-    {"name": "A Browser", "thread": "review gate", "status": "pending", "note": "sample"}],
-  "gates": [
-    {"name": "Gemini review", "status": "passed", "note": "sample"},
-    {"name": "Dot ≥90 merge", "status": "pending", "note": "sample"},
-    {"name": "CI exact-head", "status": "passed", "note": "sample"}],
-  "approval": {"repo": "owner/example", "branch": "feat/example", "sha": "0000000000000000000000000000000000000000", "additions": 0, "deletions": 0,
-               "diff": "+0 / -0", "action": "PUSH", "note": "DEMO record-only — bukan approval nyata"},
-  "transcript": ["[sample] transcript thread tampil di sini saat feed hook masuk",
-                 "[sample] tool call / diff wrapping, approval bound SHA+diff"]}
-
 def feed():
     try:
         raw = json.load(open(FEED))
+    except FileNotFoundError:
+        return {"source": "MISSING", "collected_at": None, "ts": None, "projects": [], "gates": [], "approval": None, "transcript": [], "pr_total": 0, "state": "OFFLINE"}
     except Exception:
-        return SAMPLE_FEED
+        return {"source": "INVALID", "collected_at": None, "ts": None, "projects": [], "gates": [], "approval": None, "transcript": [], "pr_total": 0, "state": "OFFLINE"}
     d = validate_feed(raw)
     if d is None:
         return {"source": "INVALID", "collected_at": None, "ts": None, "projects": [], "gates": [], "approval": None, "transcript": [], "pr_total": 0, "state": "OFFLINE"}
@@ -266,7 +252,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",
 </main>
 <script>
 const $=id=>document.getElementById(id),icon={running:'● Running',passed:'✓ Passed',pending:'◷ Pending',failed:'× Failed',stale:'◴ Stale',offline:'○ Offline'};
-let approval=null,decided=false,feedCache=null,selected=0;
+let approval=null,decisions={},feedCache=null,selected=0;
+const approvalKey=a=>a?[a.repo,a.branch,a.sha,a.action,a.additions,a.deletions].join('|'):'';
 const opTok=()=>sessionStorage.getItem('orbitalOp')||'';
 const authFetch=(u,o={})=>fetch(u,{...o,headers:{...(o.headers||{}),'X-Orbital-Operator':opTok()}});
 const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -309,13 +296,17 @@ catch(e){const b=$('refreshErr');b.style.display='';b.textContent='× Refresh ga
 $('fresh').textContent='freshness: '+new Date(s.ts*1000).toLocaleTimeString('id-ID')+' WIB';
 const age=f.collected_at?Math.round((Date.now()/1000-f.collected_at)/60):null,stale=f.state==='STALE'||(age!==null&&age>30);
 $('feedBadge').innerHTML='Feed: <b>'+esc(f.source)+(stale?' · STALE '+age+'m':'')+'</b>';
-$('feedNote').textContent=f.source==='SAMPLE'?'Project/gate masih SAMPLE berlabel — feed nyata masuk via POST /hook (scheduler fallback 15m). Fleet/resource REAL dari Oracle.'
+$('feedNote').textContent=f.source==='MISSING'?'Feed belum pernah masuk (MISSING) — bukan sample. Feed nyata masuk via POST /hook (scheduler fallback 15m). Fleet/resource REAL dari Oracle.'
+:f.source==='INVALID'?'Feed di disk rusak/tidak valid (INVALID) — ditampilkan kosong, bukan sample.'
 :'Feed nyata dari hook'+(f.pr_total!==undefined?' · '+f.pr_total+' PR terbuka':'')+' · '+(f.ts?new Date(f.ts*1000).toLocaleString('id-ID')+' WIB':'-')+(stale?' · STALE >30m':'');
 feedCache=f;if(!feedCache._sel){const i=(f.projects||[]).findIndex(x=>x.pr);selected=i>=0?i:0;feedCache._sel=1}if(selected>=(f.projects||[]).length)selected=0;
 renderProjects();renderThread();renderGates();
 approval=f.approval;const can=!!approval&&f.state==='FRESH';
-$('approveBtn').disabled=$('rejectBtn').disabled=!can||decided;
-if(!can)$('decisionState').textContent='○ Keputusan nonaktif: '+(f.source==='SAMPLE'?'feed SAMPLE':f.state!=='FRESH'?'feed '+(f.state||'stale'):'tidak ada approval menunggu');
+const dk=approvalKey(approval),drec=decisions[dk];
+$('approveBtn').disabled=$('rejectBtn').disabled=!can||!!drec;
+if(drec&&drec.state==='done'){$('decisionState').className='st '+(drec.v==='approve'?'passed':'failed');$('decisionState').textContent=(drec.v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+drec.id}
+else if(drec)$('decisionState').textContent='◷ Mencatat…';
+if(!can)$('decisionState').textContent='○ Keputusan nonaktif: '+(f.source==='MISSING'?'feed belum ada (MISSING)':f.source==='INVALID'?'feed rusak (INVALID)':f.state!=='FRESH'?'feed '+(f.state||'stale'):'tidak ada approval menunggu');
 $('approvalBody').innerHTML=approval?[['Repo',approval.repo],['Branch',approval.branch],['SHA',approval.sha],['Diff',approval.diff],['Action',approval.action]]
 .map(([k,v])=>`<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>`).join('')+`<small class="mut">${esc(approval.note||'')}</small>`
 :'<div class="empty"><b>Tidak ada approval menunggu</b>Approval nyata tampil terikat repo, branch, full SHA, dan diff.</div>';
@@ -329,15 +320,16 @@ $('containers').innerHTML=(s.containers&&s.containers.length)?s.containers.map(c
 const name=String(c).split(' ')[0],rest=String(c).slice(name.length);
 return `<div class="card"><div class="row"><b>${esc(name)}</b><span class="st running">● Up</span></div><span class="gateNote">${esc(rest.trim())}</span></div>`}).join('')
 :'<div class="empty"><b>Tidak ada container</b>atau sumber container nonaktif.</div>'}
-async function decide(v){if(decided||!approval)return;decided=true;
+async function decide(v){const ap=approval,k=approvalKey(ap);if(!ap||decisions[k])return;decisions[k]={state:'pending',v};
 $('approveBtn').disabled=$('rejectBtn').disabled=true;$('decisionState').textContent='◷ Mencatat…';
 try{const r=await authFetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({decision:v,repo:approval.repo,branch:approval.branch,sha:approval.sha,action:approval.action,additions:approval.additions,deletions:approval.deletions})});
+body:JSON.stringify({decision:v,repo:ap.repo,branch:ap.branch,sha:ap.sha,action:ap.action,additions:ap.additions,deletions:ap.deletions})});
 if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
-$('decisionState').className='st '+(v==='approve'?'passed':'failed');
-$('decisionState').textContent=(v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+d.id}
-catch(e){decided=false;$('approveBtn').disabled=$('rejectBtn').disabled=false;
-$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi'}}
+decisions[k]={state:'done',v,id:d.id};
+if(approvalKey(approval)===k){$('decisionState').className='st '+(v==='approve'?'passed':'failed');
+$('decisionState').textContent=(v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+d.id}}
+catch(e){delete decisions[k];if(approvalKey(approval)===k){$('approveBtn').disabled=$('rejectBtn').disabled=false;
+$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi'}}}
 $('approveBtn').onclick=()=>decide('approve');$('rejectBtn').onclick=()=>decide('reject');
 $('opToken').value=opTok();$('opToken').onchange=e=>{sessionStorage.setItem('orbitalOp',e.target.value);load()};
 $('refresh').onclick=load;$('filter').oninput=()=>feedCache&&renderProjects();
@@ -350,6 +342,9 @@ load();setInterval(load,45000);
 
 
 class H(BaseHTTPRequestHandler):
+    timeout = 10  # socket deadline: slow/unauth bodies cannot hold workers
+    def setup(self):
+        super().setup(); self.connection.settimeout(10)
     def log_message(self, *a): pass
     def sendb(self, code, body, ct="application/json"):
         b = body.encode() if isinstance(body, str) else body
@@ -384,16 +379,28 @@ class H(BaseHTTPRequestHandler):
         finally:
             SEM.release()
     def _post(self):
+        # Authenticate BEFORE reading any body (unauth slow-body DoS guard).
+        if self.path == "/hook":
+            if not _authed((self.headers.get("Authorization") or "").removeprefix("Bearer "), HOOK_TOKEN):
+                return self.sendb(401, '{"error":"unauthorized"}')
+        elif self.path == "/api/decision":
+            if not self._operator():
+                return self.sendb(401, '{"error":"operator auth required"}')
+        else:
+            return self.sendb(404, '{"error":"not found"}')
         try:
             n = int(self.headers.get("Content-Length", ""))
         except Exception:
             return self.sendb(411, '{"error":"content-length required"}')
         if n < 0 or n > 65536:
             return self.sendb(413, '{"error":"too large"}')
-        raw = self.rfile.read(n)
+        try:
+            raw = self.rfile.read(n)
+        except Exception:
+            return self.sendb(408, '{"error":"body read deadline"}')
+        if len(raw) != n:
+            return self.sendb(400, '{"error":"truncated body"}')
         if self.path == "/hook":
-            if not _authed((self.headers.get("Authorization") or "").removeprefix("Bearer "), HOOK_TOKEN):
-                return self.sendb(401, '{"error":"unauthorized"}')
             try:
                 d = validate_feed(json.loads(raw))
             except Exception:
@@ -406,26 +413,26 @@ class H(BaseHTTPRequestHandler):
             EVENTS.append({"ts": int(time.time()), "event": "feed updated"})
             return self.sendb(200, '{"ok":true,"feed":true}')
         if self.path == "/api/decision":  # record-only, never executes
-            if not self._operator():
-                return self.sendb(401, '{"error":"operator auth required"}')
             try:
                 d = json.loads(raw)
             except Exception:
                 return self.sendb(400, '{"error":"bad json"}')
             if not isinstance(d, dict) or d.get("decision") not in ("approve", "reject"):
                 return self.sendb(400, '{"error":"bad decision"}')
-            f = feed()
-            ap = f.get("approval")
-            if f.get("source") != "REAL-FEED" or f.get("state") != "FRESH" or not ap:
-                return self.sendb(409, '{"error":"no fresh server-held approval"}')
-            want = {"repo": ap["repo"], "branch": ap["branch"], "sha": ap["sha"],
-                    "action": ap["action"], "additions": ap["additions"],
-                    "deletions": ap["deletions"]}
-            if any(d.get(k) != v for k, v in want.items()):
-                return self.sendb(409, '{"error":"approval mismatch (stale head/diff)"}')
-            key = hashlib.sha256(json.dumps({**want, "decision": d["decision"]},
-                                            sort_keys=True).encode()).hexdigest()
+            # Re-read/revalidate approval AND persist under the same LOCK the
+            # hook writer holds: a feed refresh cannot slip between check
+            # and persist. One decision per approval identity.
             with LOCK:
+                f = feed()
+                ap = f.get("approval")
+                if f.get("source") != "REAL-FEED" or f.get("state") != "FRESH" or not ap:
+                    return self.sendb(409, '{"error":"no fresh server-held approval"}')
+                want = {"repo": ap["repo"], "branch": ap["branch"], "sha": ap["sha"],
+                        "action": ap["action"], "additions": ap["additions"],
+                        "deletions": ap["deletions"]}
+                if any(d.get(k) != v for k, v in want.items()):
+                    return self.sendb(409, '{"error":"approval mismatch (stale head/diff)"}')
+                key = hashlib.sha256(json.dumps(want, sort_keys=True).encode()).hexdigest()
                 try:
                     all_ = json.load(open(DECISIONS))
                     if not isinstance(all_, list): all_ = []
@@ -433,8 +440,10 @@ class H(BaseHTTPRequestHandler):
                     all_ = []
                 for rec in all_:
                     if rec.get("dedupe") == key:
-                        return self.sendb(200, json.dumps(
-                            {"ok": True, "id": rec["id"], "executed": False, "deduped": True}))
+                        if rec.get("decision") == d["decision"]:
+                            return self.sendb(200, json.dumps(
+                                {"ok": True, "id": rec["id"], "executed": False, "deduped": True}))
+                        return self.sendb(409, '{"error":"approval already decided differently"}')
                 rec = {"id": key[:16], "dedupe": key, "ts": int(time.time()),
                        "operator": OPERATOR_ID, "decision": d["decision"], **want,
                        "executed": False}
@@ -447,4 +456,7 @@ class H(BaseHTTPRequestHandler):
         self.sendb(404, '{"error":"not found"}')
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 32
+    Server(("127.0.0.1", PORT), H).serve_forever()
