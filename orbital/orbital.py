@@ -179,84 +179,175 @@ def feed():
 HTML = r"""<!doctype html><html lang="id" data-theme="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>ORBITAL Console — Oracle</title>
 <style>
-:root{--bg:#0C0C0E;--surface:#141416;--elev:#1C1C20;--hover:#26262B;--border:#303036;--text:#F2F2F4;--sec:#B4B4BE;--mut:#9999A5;--accent:#FFB36B;--onacc:#171310;--run:#8CBFFF;--pass:#C4CDDC;--pend:#FFB36B;--fail:#FF858D;--stale:#C1A9E8;--off:#9999A5}
-[data-theme=light]{--bg:#F3F5F8;--surface:#FFFFFF;--elev:#F8F9FC;--hover:#E9EDF3;--border:#DCE1E9;--text:#182230;--sec:#475569;--mut:#59677B;--accent:#365A91;--onacc:#FFFFFF;--run:#275BA5;--pass:#334155;--pend:#92510B;--fail:#B42338;--stale:#70449B;--off:#59677B}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/20px Inter,system-ui,sans-serif}
-header{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
-h1{font-size:20px;margin:0 8px 0 0}.badge{padding:2px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px;color:var(--sec)}
-.badge b{color:var(--accent)}button{min-height:44px;padding:8px 14px;border-radius:6px;border:1px solid var(--border);background:var(--elev);color:var(--text);cursor:pointer}
-button.primary{background:var(--accent);color:var(--onacc);border-color:var(--accent);font-weight:600}
-button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible,.item[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-input[type=search]{width:100%;min-height:44px;padding:8px 12px;margin-bottom:12px;border-radius:6px;border:1px solid var(--border);background:var(--elev);color:var(--text)}
-.item.hl{border-color:var(--accent)}.empty{color:var(--mut);padding:16px;border:1px dashed var(--border);border-radius:10px;text-align:center}
-.add{color:var(--run)}.del{color:var(--fail)}a{color:var(--accent)}
-.grid{display:grid;grid-template-columns:clamp(220px,19vw,280px) minmax(0,1fr) clamp(280px,23vw,360px);gap:12px;padding:12px}
-.panel{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px;min-width:0}
-.panel h2{font-size:16px;margin:0 0 12px}.item{padding:10px;border:1px solid var(--border);border-radius:6px;margin-bottom:8px;background:var(--elev);overflow-wrap:anywhere}
-.item small{color:var(--mut);display:block}.st{font-weight:600}.running{color:var(--run)}.passed{color:var(--pass)}.pending{color:var(--pend)}.failed{color:var(--fail)}.stale{color:var(--stale)}.offline{color:var(--off)}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",monospace;color:var(--sec)}
-.kv{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)}.kv span{color:var(--mut)}
-#menuBtn{display:none}.scrim{display:none}
-@media(max-width:1200px){.grid{grid-template-columns:clamp(220px,25vw,280px) minmax(0,1fr)}#right{grid-column:1/-1}}
-@media(max-width:900px){.grid{grid-template-columns:minmax(0,1fr)}#menuBtn{display:block}
-#left{position:fixed;inset:0 auto 0 0;width:280px;z-index:20;transform:translateX(-100%);transition:transform .2s;border-radius:0;overflow:auto}
-#left.open{transform:none}.scrim.open{display:block;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:19}}
+:root{--bg:#0C0C0E;--surface:#141416;--elev:#1C1C20;--hover:#26262B;--border:#303036;--text:#F2F2F4;--sec:#B4B4BE;--mut:#9999A5;--accent:#FFB36B;--onacc:#171310;--run:#8CBFFF;--pass:#C4CDDC;--pend:#FFB36B;--fail:#FF858D;--stale:#C1A9E8;--off:#9999A5;--shadow:0 12px 32px rgba(0,0,0,.45)}
+[data-theme=light]{--bg:#F3F5F8;--surface:#FFFFFF;--elev:#F8F9FC;--hover:#E9EDF3;--border:#DCE1E9;--text:#182230;--sec:#475569;--mut:#59677B;--accent:#365A91;--onacc:#FFFFFF;--run:#275BA5;--pass:#334155;--pend:#92510B;--fail:#B42338;--stale:#70449B;--off:#59677B;--shadow:0 12px 32px rgba(24,34,48,.14)}
+*{box-sizing:border-box}html{scrollbar-color:var(--border) transparent}body{margin:0;background:var(--bg);color:var(--text);font:14px/20px Inter,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:var(--border);border-radius:8px}
+header{position:sticky;top:0;z-index:30;display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--surface) 92%,transparent);backdrop-filter:blur(10px);flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:10px;margin-right:4px}.orbit{width:30px;height:30px;border:2px solid var(--accent);border-radius:50%;position:relative;flex:none}
+.orbit:after{content:"";position:absolute;inset:8px;background:var(--accent);border-radius:50%}.orbit i{position:absolute;top:-4px;right:1px;width:7px;height:7px;background:var(--run);border-radius:50%}
+h1{font-size:17px;letter-spacing:.14em;margin:0}h1 small{display:block;font-size:10px;letter-spacing:.18em;color:var(--mut);font-weight:500}
+.badge{padding:3px 9px;border:1px solid var(--border);border-radius:999px;font-size:11px;color:var(--sec);background:var(--elev);white-space:nowrap}.badge b{color:var(--accent)}
+button{min-height:44px;padding:8px 14px;border-radius:6px;border:1px solid var(--border);background:var(--elev);color:var(--text);cursor:pointer;font:inherit;transition:background .15s,border-color .15s}
+button:hover:not(:disabled){background:var(--hover);border-color:var(--mut)}button.primary{background:var(--accent);color:var(--onacc);border-color:var(--accent);font-weight:700}
+button.danger:hover:not(:disabled){border-color:var(--fail);color:var(--fail)}button:disabled{opacity:.45;cursor:default}
+button:focus-visible,input:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input{font:inherit;color:var(--text);background:var(--elev);border:1px solid var(--border);border-radius:6px;min-height:44px;padding:8px 12px}
+input::placeholder{color:var(--mut)}#filter{width:100%}#opToken{width:170px}.spacer{flex:1}
+.grid{display:grid;grid-template-columns:clamp(232px,19vw,292px) minmax(0,1fr) clamp(292px,23vw,368px);gap:12px;padding:12px;align-items:start;max-width:1920px;margin:auto}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:14px;min-width:0}
+.panel h2{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin:2px 0 12px;display:flex;justify-content:space-between;align-items:center}
+.count{background:var(--hover);color:var(--sec);border-radius:999px;padding:1px 8px;font-size:11px;letter-spacing:0}
+.proj{padding:10px 11px;border:1px solid transparent;border-radius:10px;margin-bottom:4px;cursor:pointer;overflow-wrap:anywhere;transition:background .15s}
+.proj:hover{background:var(--hover)}.proj.sel{background:var(--elev);border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
+.proj .row{display:flex;gap:8px;align-items:center}.proj b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dot{width:9px;height:9px;border-radius:50%;flex:none}.dot.running{background:var(--run);box-shadow:0 0 0 4px color-mix(in srgb,var(--run) 18%,transparent)}
+.dot.passed{background:var(--pass)}.dot.pending{background:var(--pend)}.dot.failed{background:var(--fail)}.dot.stale{background:var(--stale)}.dot.offline{background:var(--off)}
+.proj small,.mut{color:var(--mut);display:block;font-size:12px}.st{font-weight:600;font-size:12px;white-space:nowrap}
+.running{color:var(--run)}.passed{color:var(--pass)}.pending{color:var(--pend)}.failed{color:var(--fail)}.stale{color:var(--stale)}.offline{color:var(--off)}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.threadHead{border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:14px}
+.threadHead h2{font-size:18px;letter-spacing:0;text-transform:none;color:var(--text);margin:0 0 4px;overflow-wrap:anywhere}
+.meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.chip{font:12px "JetBrains Mono",ui-monospace,monospace;background:var(--elev);border:1px solid var(--border);border-radius:6px;padding:3px 8px;color:var(--sec);overflow-wrap:anywhere}
+.msg{display:flex;gap:10px;margin:0 0 12px}.avatar{width:30px;height:30px;border-radius:50%;background:var(--hover);border:1px solid var(--border);display:grid;place-items:center;font-size:11px;font-weight:700;color:var(--accent);flex:none}
+.bubble{background:var(--elev);border:1px solid var(--border);border-radius:4px 14px 14px 14px;padding:10px 13px;min-width:0;flex:1;overflow-wrap:anywhere}
+.bubble .who{font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--mut);margin-bottom:3px}
+.tool{border:1px solid var(--border);border-left:3px solid var(--run);border-radius:6px;background:var(--surface);padding:9px 12px;margin:0 0 12px 40px;overflow-wrap:anywhere}
+.tool .who{font:11px "JetBrains Mono",monospace;color:var(--run);letter-spacing:.06em}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",ui-monospace,monospace;color:var(--sec);margin:0}
+.diff{border:1px solid var(--border);border-radius:6px;overflow:hidden;margin:0 0 12px 40px;font:13px/20px "JetBrains Mono",monospace}
+.diff div{padding:2px 12px;white-space:pre-wrap;overflow-wrap:anywhere}.diff .add{background:color-mix(in srgb,var(--run) 12%,transparent);color:var(--run)}
+.diff .del{background:color-mix(in srgb,var(--fail) 12%,transparent);color:var(--fail)}.diff .ctx{color:var(--sec)}
+.approval{border:1px solid var(--accent);border-radius:14px;padding:16px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,var(--elev)),var(--elev));box-shadow:var(--shadow);margin-top:16px}
+.approval h3{margin:0 0 4px;font-size:15px}.approval .warn{color:var(--pend);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--border)}.kv span{color:var(--mut)}.kv b{text-align:right;overflow-wrap:anywhere;font-family:"JetBrains Mono",monospace;font-size:12px}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.actions button{flex:1;min-width:140px}
+.card{background:var(--elev);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px}
+.card.hl{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}.card .row{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.meter{height:6px;background:var(--hover);border-radius:99px;overflow:hidden;margin:6px 0 2px}.meter i{display:block;height:100%;background:var(--accent);border-radius:99px}
+.score{font:700 20px "JetBrains Mono",monospace}.gateNote{color:var(--mut);font-size:12px;display:block;margin-top:3px;overflow-wrap:anywhere}
+.empty{color:var(--mut);padding:22px 16px;border:1px dashed var(--border);border-radius:10px;text-align:center}.empty b{color:var(--sec);display:block;margin-bottom:4px}
+.skel{height:54px;border-radius:10px;margin-bottom:8px;background:linear-gradient(90deg,var(--elev),var(--hover),var(--elev));background-size:200% 100%;animation:sh 1.4s infinite}
+@keyframes sh{to{background-position:-200% 0}}@media(prefers-reduced-motion:reduce){.skel{animation:none}*{transition:none!important}}
+#menuBtn{display:none}.scrim{display:none}#refreshErr{color:var(--fail);border-color:var(--fail)}
+@media(max-width:1200px){.grid{grid-template-columns:clamp(232px,26vw,292px) minmax(0,1fr)}#right{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}#right h2{grid-column:1/-1}}
+@media(max-width:900px){.grid{grid-template-columns:minmax(0,1fr);padding:8px}#menuBtn{display:block}#opToken{width:130px}
+#left{position:fixed;inset:0 auto 0 0;width:min(300px,86vw);z-index:40;transform:translateX(-105%);transition:transform .2s;border-radius:0;overflow:auto;box-shadow:var(--shadow)}
+#left.open{transform:none}.scrim.open{display:block;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:39}
+.tool,.diff{margin-left:0}.approval{position:sticky;bottom:8px;z-index:10}header{padding:8px}}
 </style></head><body>
-<header><button id="menuBtn" aria-label="Menu" aria-expanded="false" aria-controls="left">☰</button><h1>ORBITAL Console</h1>
+<header><button id="menuBtn" aria-label="Menu project" aria-expanded="false" aria-controls="left">☰</button>
+<div class="logo"><div class="orbit" aria-hidden="true"><i></i></div><h1>ORBITAL<small>CONSOLE · ORACLE</small></h1></div>
 <span class="badge">Oracle · <b>REAL</b></span><span class="badge" id="feedBadge">Feed: …</span>
 <span class="badge">MONITOR-ONLY</span><span class="badge">EXECUTOR <b>OFF</b></span>
-<span class="badge" id="fresh">freshness: …</span>
-<input type="password" id="opToken" placeholder="Operator token" aria-label="Operator token" style="width:180px;min-height:44px;padding:8px;border-radius:6px;border:1px solid var(--border);background:var(--elev);color:var(--text)"><button id="refresh">Refresh</button><span class="badge" id="refreshErr" role="alert" style="display:none;color:var(--fail)"></span><button id="theme">Light</button></header>
+<span class="badge" id="fresh">freshness: …</span><span class="spacer"></span>
+<input type="password" id="opToken" placeholder="Operator token" aria-label="Operator token">
+<button id="refresh">↻ Refresh</button><span class="badge" id="refreshErr" role="alert" style="display:none"></span>
+<button id="theme" aria-label="Ganti tema">Light</button></header>
 <div class="scrim" id="scrim"></div>
 <main class="grid">
-<aside class="panel" id="left"><h2>Projects / Threads</h2><input type="search" id="filter" placeholder="Filter project / PR…" aria-label="Filter project"><div id="projects">memuat…</div>
-<p><small id="feedNote" style="color:var(--mut)"></small></p></aside>
-<section class="panel"><h2>Thread</h2><div id="transcript"></div>
-<div class="item" id="approvalCard"><b>Approval required — record-only</b><div id="approvalBody"></div>
-<p><small>Approve push ≠ merge ≠ deploy. Keputusan hanya tercatat di sini, tidak menjalankan apa pun.</small></p>
-<button class="primary" id="approveBtn">Approve (record)</button> <button id="rejectBtn">Reject (record)</button>
-<p id="decisionState" class="st pending">◷ Pending</p></div></section>
-<aside class="panel" id="right"><h2>Fleet / Resource / T3</h2><div id="fleet">memuat…</div>
-<h2 style="margin-top:16px">Review Gates</h2><div id="gates"></div>
-<h2 style="margin-top:16px">Containers</h2><div id="containers"></div></aside>
+<aside class="panel" id="left" aria-label="Projects dan threads"><h2>Projects / Threads <span class="count" id="projCount">–</span></h2>
+<input type="search" id="filter" placeholder="Filter project / PR…" aria-label="Filter project"><div style="height:10px"></div>
+<div id="projects"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
+<p><small id="feedNote" class="mut"></small></p></aside>
+<section class="panel" aria-label="Thread aktif"><div class="threadHead"><h2 id="threadTitle">Thread</h2>
+<div class="mut" id="threadSub">Memuat feed…</div><div class="meta" id="threadMeta"></div></div>
+<div id="transcript"><div class="skel"></div><div class="skel"></div></div>
+<div class="approval" id="approvalCard"><div class="warn">⚠ Approval required — record-only</div>
+<h3>Keputusan operator</h3><div id="approvalBody"></div>
+<p><small class="mut">Approve push ≠ merge ≠ deploy. Keputusan hanya tercatat di sini, tidak menjalankan apa pun. Executor tetap OFF.</small></p>
+<div class="actions"><button class="primary" id="approveBtn">✓ Approve (record)</button>
+<button class="danger" id="rejectBtn">× Reject (record)</button></div>
+<p id="decisionState" class="st pending" role="status">◷ Pending</p></div></section>
+<aside class="panel" id="right" aria-label="Fleet dan gates"><h2>Fleet / Resource <span class="count">REAL</span></h2>
+<div id="fleet"><div class="skel"></div><div class="skel"></div></div>
+<h2>Review Gates <span class="count" id="gateCount">–</span></h2><div id="gates"></div>
+<h2>Containers</h2><div id="containers"></div></aside>
 </main>
 <script>
-const $=id=>document.getElementById(id), icon={running:'● Running',passed:'✓ Passed',pending:'◷ Pending',failed:'× Failed',stale:'◴ Stale',offline:'○ Offline'};
-let approval=null, decided=false, feedCache=null;
+const $=id=>document.getElementById(id),icon={running:'● Running',passed:'✓ Passed',pending:'◷ Pending',failed:'× Failed',stale:'◴ Stale',offline:'○ Offline'};
+let approval=null,decided=false,feedCache=null,selected=0;
 const opTok=()=>sessionStorage.getItem('orbitalOp')||'';
 const authFetch=(u,o={})=>fetch(u,{...o,headers:{...(o.headers||{}),'X-Orbital-Operator':opTok()}});
 const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function renderProjects(){const q=($('filter').value||'').toLowerCase();const ps=(feedCache.projects||[]).filter(p=>JSON.stringify(p).toLowerCase().includes(q));
-$('projects').innerHTML=ps.length?ps.map(p=>`<div class="item" tabindex="0" data-repo="${esc(p.repo||'')}" data-pr="${esc(p.pr||'')}"><b>${esc(p.name)}</b>${p.pr?' #'+esc(p.pr):''}<small>${esc(p.thread||'')}</small><span class="st ${esc(p.status)}">${icon[p.status]||esc(p.status)}</span><small>${esc(p.note||'')}</small>${p.url?`<small><a href="${esc(p.url)}" target="_blank" rel="noopener">Buka PR ↗</a></small>`:''}</div>`).join(''):'<div class="empty">Tidak ada project cocok filter.</div>';
-document.querySelectorAll('#projects .item').forEach(el=>{const jump=()=>{document.querySelectorAll('#gates .item').forEach(g=>g.classList.toggle('hl',g.dataset.repo===el.dataset.repo&&g.dataset.pr===el.dataset.pr));const t=document.querySelector('#gates .item.hl');if(t)t.scrollIntoView({behavior:'smooth',block:'center'});close()};el.onclick=jump;el.onkeydown=e=>{if(e.key==='Enter')jump()}})}
-async function load(){
- let s,f; try{const rs=await Promise.all([authFetch('/api/status'),authFetch('/api/feed')]);if(rs.some(r=>!r.ok))throw new Error(rs.map(r=>r.status).join('/'));[s,f]=await Promise.all(rs.map(r=>r.json()));$('refreshErr').style.display='none'}catch(e){const b=$('refreshErr');b.style.display='';b.textContent='× Refresh gagal ('+e.message+') — data lama mungkin stale';return}
- $('fresh').textContent='freshness: '+new Date(s.ts*1000).toLocaleTimeString('id-ID')+' WIB';
- const age=f.collected_at?Math.round((Date.now()/1000-f.collected_at)/60):null, stale=f.state==='STALE'||(age!==null&&age>30);
- $('feedBadge').innerHTML='Feed: <b>'+esc(f.source)+(stale?' · STALE '+age+'m':'')+'</b>';
- $('feedNote').textContent=f.source==='SAMPLE'?'Project/gate masih SAMPLE — feed nyata masuk via POST /hook (scheduler VM fallback 15m). Panel fleet/T3/resource REAL dari Oracle.':'Feed nyata dari hook'+(f.pr_total!==undefined?' · '+f.pr_total+' PR terbuka':'')+' · '+(f.ts?new Date(f.ts*1000).toLocaleString('id-ID')+' WIB':'-')+(stale?' · STALE >30m, scheduler fallback belum update':'');
- feedCache=f; renderProjects();
- $('transcript').innerHTML=(f.transcript||[]).length?(f.transcript).map(t=>`<div class="item"><pre>${esc(t).replace(/\(\+(\d+)\/(-\d+)\)/g,'( <span class="add">+$1</span> / <span class="del">$2</span> )')}</pre></div>`).join(''):'<div class="empty">Transcript kosong — menunggu feed hook.</div>';
- approval=f.approval; const canDecide=!!approval&&f.state==='FRESH';$('approveBtn').disabled=$('rejectBtn').disabled=!canDecide||decided;if(!canDecide)$('decisionState').textContent='○ Keputusan nonaktif: '+(f.source==='SAMPLE'?'feed SAMPLE':f.state!=='FRESH'?'feed '+(f.state||'stale'):'tidak ada approval menunggu');
- $('approvalBody').innerHTML=approval?`<div class="kv"><span>Repo</span><b>${esc(approval.repo)}</b></div><div class="kv"><span>Branch</span><b>${esc(approval.branch)}</b></div><div class="kv"><span>SHA</span><b>${esc(approval.sha)}</b></div><div class="kv"><span>Diff</span><b>${esc(approval.diff)}</b></div><div class="kv"><span>Action</span><b>${esc(approval.action)}</b></div><small>${esc(approval.note||'')}</small>`:'<div class="empty">Tidak ada approval menunggu.</div>';
- $('fleet').replaceChildren(...[['Load',(s.load||[]).join(' / ')],['RAM available',s.mem_available_mb+' MB'],['Swap free',s.swap_free_mb+' MB'],['Disk free',s.disk_free],['Watch service',(s.watch_service||'-')+' '+(s.watch_state||'')],['Watch HTTP',s.watch_http||'-'],['Executor',s.executor],['Uptime',s.uptime_s+'s']].map(([k,v])=>{const d=document.createElement('div');d.className='kv';const a=document.createElement('span');a.textContent=k;const b=document.createElement('b');b.textContent=String(v??'-');d.append(a,b);return d}));
- $('gates').innerHTML=(f.gates||[]).length?f.gates.map(g=>`<div class="item" data-repo="${esc(g.repo||'')}" data-pr="${esc(g.pr||'')}"><b>${esc(g.name)}</b> <span class="st ${esc(g.status)}">${icon[g.status]||esc(g.status)}</span><small>${esc(g.note||'')}</small></div>`).join(''):'<div class="empty">Tidak ada gate aktif.</div>';
- $('containers').replaceChildren(...((s.containers&&s.containers.length?s.containers:['—']).map(c=>{const d=document.createElement('div');d.className='item';d.textContent=c;return d})));
-}
-async function decide(v){ if(decided||!approval)return; decided=true;
- $('approveBtn').disabled=$('rejectBtn').disabled=true; $('decisionState').textContent='◷ Mencatat…';
- try{const r=await authFetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision:v,repo:approval.repo,branch:approval.branch,sha:approval.sha,action:approval.action,additions:approval.additions,deletions:approval.deletions})});if(!r.ok)throw new Error('HTTP '+r.status);
-  const d=await r.json(); $('decisionState').className='st '+(v==='approve'?'passed':'failed');
-  $('decisionState').textContent=(v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+d.id;
- }catch(e){decided=false;$('approveBtn').disabled=$('rejectBtn').disabled=false;$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi';}}
-$('approveBtn').onclick=()=>decide('approve'); $('rejectBtn').onclick=()=>decide('reject');
+const stHtml=s=>`<span class="st ${esc(s)}">${icon[s]||esc(s)}</span>`;
+function selProject(){return (feedCache&&feedCache.projects||[])[selected]||null}
+function renderProjects(){const q=($('filter').value||'').toLowerCase(),all=feedCache.projects||[];
+$('projCount').textContent=all.length;
+const ps=all.map((p,i)=>[p,i]).filter(([p])=>JSON.stringify(p).toLowerCase().includes(q));
+$('projects').innerHTML=ps.length?ps.map(([p,i])=>`<div class="proj ${i===selected?'sel':''}" tabindex="0" role="button" aria-pressed="${i===selected}" data-i="${i}">
+<div class="row"><span class="dot ${esc(p.status)}" aria-hidden="true"></span><b>${esc(p.name)}${p.pr?' #'+esc(p.pr):''}</b>${stHtml(p.status)}</div>
+<small>${esc(p.thread||p.repo||'')}</small><small>${esc(p.note||'')}</small>
+${p.url?`<small><a href="${esc(p.url)}" target="_blank" rel="noopener">Buka PR ↗</a></small>`:''}</div>`).join('')
+:'<div class="empty"><b>Tidak ada project</b>Tidak ada yang cocok dengan filter.</div>';
+document.querySelectorAll('#projects .proj').forEach(el=>{const pick=()=>{selected=+el.dataset.i;renderProjects();renderThread();renderGates();close()};
+el.onclick=e=>{if(e.target.tagName!=='A')pick()};el.onkeydown=e=>{if(e.key==='Enter')pick()}})}
+function renderThread(){const p=selProject(),f=feedCache;
+$('threadTitle').textContent=p?`${p.name}${p.pr?' #'+p.pr:''}`:'Thread';
+$('threadSub').textContent=p?(p.thread||p.note||''):'Pilih project di kiri.';
+$('threadMeta').innerHTML=p?[p.repo,p.sha?p.sha.slice(0,12):'',p.status].filter(Boolean).map(x=>`<span class="chip">${esc(x)}</span>`).join('')+stHtml(p.status):'';
+const tr=f.transcript||[];
+$('transcript').innerHTML=tr.length?tr.map(t=>{const s=String(t);
+ if(/^\[sample\]/i.test(s))return `<div class="msg"><div class="avatar">S</div><div class="bubble"><div class="who">Sample · bukan data nyata</div>${esc(s.replace(/^\[sample\]\s*/i,''))}</div></div>`;
+ if(/^(\+|-{1,2} |@@)/.test(s))return `<div class="diff">${s.split('\n').map(l=>`<div class="${l.startsWith('+')?'add':l.startsWith('-')?'del':'ctx'}">${esc(l)}</div>`).join('')}</div>`;
+ if(/tool|bash|exec|test|ci\b/i.test(s.slice(0,40)))return `<div class="tool"><div class="who">⚙ TOOL</div><pre>${esc(s)}</pre></div>`;
+ return `<div class="msg"><div class="avatar">◉</div><div class="bubble"><div class="who">Thread</div>${esc(s).replace(/\(\+(\d+)\/(-\d+)\)/g,'( <span style="color:var(--run)">+$1</span> / <span style="color:var(--fail)">$2</span> )')}</div></div>`}).join('')
+:'<div class="empty"><b>Transcript kosong</b>Belum ada transcript dari feed hook. Panel ini tidak mengarang isi — data tampil saat collector mengirimnya.</div>'}
+function renderGates(){const f=feedCache,p=selProject(),gs=f.gates||[];$('gateCount').textContent=gs.length;
+$('gates').innerHTML=gs.length?gs.map(g=>{const m=String(g.note||'').match(/(\d{1,3})\s*\/\s*100/);
+return `<div class="card ${p&&g.repo===p.repo&&g.pr===p.pr?'hl':''}"><div class="row"><b>${esc(g.name)}</b>${m?`<span class="score">${esc(m[1])}<small class="mut">/100</small></span>`:stHtml(g.status)}</div>
+${m?stHtml(g.status):''}<span class="gateNote">${esc(g.note||'')}</span>
+${g.sha?`<span class="gateNote" style="font-family:monospace">${esc(g.sha.slice(0,12))}</span>`:''}</div>`}).join('')
+:'<div class="empty"><b>Tidak ada gate aktif</b>Gate Gemini / Dot / CI tampil di sini dari feed nyata.</div>'}
+function meter(label,val,max,unit){const pct=max?Math.max(0,Math.min(100,Math.round(val/max*100))):0;
+return `<div class="card"><div class="row"><span class="mut">${esc(label)}</span><b>${esc(val)} ${esc(unit)}</b></div><div class="meter"><i style="width:${pct}%"></i></div></div>`}
+async function load(){let s,f;
+try{const rs=await Promise.all([authFetch('/api/status'),authFetch('/api/feed')]);
+if(rs.some(r=>!r.ok))throw new Error(rs.map(r=>r.status).join('/'));
+[s,f]=await Promise.all(rs.map(r=>r.json()));$('refreshErr').style.display='none'}
+catch(e){const b=$('refreshErr');b.style.display='';b.textContent='× Refresh gagal ('+e.message+') — masukkan operator token / data lama mungkin stale';return}
+$('fresh').textContent='freshness: '+new Date(s.ts*1000).toLocaleTimeString('id-ID')+' WIB';
+const age=f.collected_at?Math.round((Date.now()/1000-f.collected_at)/60):null,stale=f.state==='STALE'||(age!==null&&age>30);
+$('feedBadge').innerHTML='Feed: <b>'+esc(f.source)+(stale?' · STALE '+age+'m':'')+'</b>';
+$('feedNote').textContent=f.source==='SAMPLE'?'Project/gate masih SAMPLE berlabel — feed nyata masuk via POST /hook (scheduler fallback 15m). Fleet/resource REAL dari Oracle.'
+:'Feed nyata dari hook'+(f.pr_total!==undefined?' · '+f.pr_total+' PR terbuka':'')+' · '+(f.ts?new Date(f.ts*1000).toLocaleString('id-ID')+' WIB':'-')+(stale?' · STALE >30m':'');
+feedCache=f;if(!feedCache._sel){const i=(f.projects||[]).findIndex(x=>x.pr);selected=i>=0?i:0;feedCache._sel=1}if(selected>=(f.projects||[]).length)selected=0;
+renderProjects();renderThread();renderGates();
+approval=f.approval;const can=!!approval&&f.state==='FRESH';
+$('approveBtn').disabled=$('rejectBtn').disabled=!can||decided;
+if(!can)$('decisionState').textContent='○ Keputusan nonaktif: '+(f.source==='SAMPLE'?'feed SAMPLE':f.state!=='FRESH'?'feed '+(f.state||'stale'):'tidak ada approval menunggu');
+$('approvalBody').innerHTML=approval?[['Repo',approval.repo],['Branch',approval.branch],['SHA',approval.sha],['Diff',approval.diff],['Action',approval.action]]
+.map(([k,v])=>`<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>`).join('')+`<small class="mut">${esc(approval.note||'')}</small>`
+:'<div class="empty"><b>Tidak ada approval menunggu</b>Approval nyata tampil terikat repo, branch, full SHA, dan diff.</div>';
+const mem=s.mem_available_mb||0;
+$('fleet').innerHTML=meter('RAM available',mem,5600,'MB')+meter('Load 1m',(s.load||[])[0]??'-',2,'')
++[['Load 1/5/15',(s.load||[]).join(' / ')],['Swap free',(s.swap_free_mb??'-')+' MB'],['Disk free',s.disk_free],
+['Watch service',(s.watch_service||'-')+' · '+(s.watch_state||'-')],['Watch HTTP',s.watch_http||'-'],
+['Executor',s.executor],['Uptime',Math.floor((s.uptime_s||0)/60)+' mnt']]
+.map(([k,v])=>`<div class="kv"><span>${esc(k)}</span><b>${esc(v??'-')}</b></div>`).join('');
+$('containers').innerHTML=(s.containers&&s.containers.length)?s.containers.map(c=>{
+const name=String(c).split(' ')[0],rest=String(c).slice(name.length);
+return `<div class="card"><div class="row"><b>${esc(name)}</b><span class="st running">● Up</span></div><span class="gateNote">${esc(rest.trim())}</span></div>`}).join('')
+:'<div class="empty"><b>Tidak ada container</b>atau sumber container nonaktif.</div>'}
+async function decide(v){if(decided||!approval)return;decided=true;
+$('approveBtn').disabled=$('rejectBtn').disabled=true;$('decisionState').textContent='◷ Mencatat…';
+try{const r=await authFetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({decision:v,repo:approval.repo,branch:approval.branch,sha:approval.sha,action:approval.action,additions:approval.additions,deletions:approval.deletions})});
+if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
+$('decisionState').className='st '+(v==='approve'?'passed':'failed');
+$('decisionState').textContent=(v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+d.id}
+catch(e){decided=false;$('approveBtn').disabled=$('rejectBtn').disabled=false;
+$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi'}}
+$('approveBtn').onclick=()=>decide('approve');$('rejectBtn').onclick=()=>decide('reject');
 $('opToken').value=opTok();$('opToken').onchange=e=>{sessionStorage.setItem('orbitalOp',e.target.value);load()};
-$('refresh').onclick=load; $('filter').oninput=()=>feedCache&&renderProjects();
+$('refresh').onclick=load;$('filter').oninput=()=>feedCache&&renderProjects();
 $('theme').onclick=()=>{const h=document.documentElement,n=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=n;$('theme').textContent=n==='dark'?'Light':'Dark'};
-const close=()=>{$('left').classList.remove('open');$('scrim').classList.remove('open');$('menuBtn').setAttribute('aria-expanded','false');$('menuBtn').focus()};
-$('menuBtn').onclick=()=>{$('left').classList.add('open');$('scrim').classList.add('open');$('menuBtn').setAttribute('aria-expanded','true');$('filter').focus()}; $('scrim').onclick=close;document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('left').classList.contains('open'))close()});
-load(); setInterval(load,45000);
+const close=()=>{if(!$('left').classList.contains('open'))return;$('left').classList.remove('open');$('scrim').classList.remove('open');$('menuBtn').setAttribute('aria-expanded','false');$('menuBtn').focus()};
+$('menuBtn').onclick=()=>{$('left').classList.add('open');$('scrim').classList.add('open');$('menuBtn').setAttribute('aria-expanded','true');$('filter').focus()};
+$('scrim').onclick=close;document.addEventListener('keydown',e=>{if(e.key==='Escape')close()});
+load();setInterval(load,45000);
 </script></body></html>"""
+
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
