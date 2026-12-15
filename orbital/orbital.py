@@ -77,7 +77,10 @@ header{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1
 h1{font-size:20px;margin:0 8px 0 0}.badge{padding:2px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px;color:var(--sec)}
 .badge b{color:var(--accent)}button{min-height:44px;padding:8px 14px;border-radius:6px;border:1px solid var(--border);background:var(--elev);color:var(--text);cursor:pointer}
 button.primary{background:var(--accent);color:var(--onacc);border-color:var(--accent);font-weight:600}
-button:disabled{opacity:.5;cursor:default}
+button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible,.item[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input[type=search]{width:100%;min-height:44px;padding:8px 12px;margin-bottom:12px;border-radius:6px;border:1px solid var(--border);background:var(--elev);color:var(--text)}
+.item.hl{border-color:var(--accent)}.empty{color:var(--mut);padding:16px;border:1px dashed var(--border);border-radius:10px;text-align:center}
+.add{color:var(--run)}.del{color:var(--fail)}a{color:var(--accent)}
 .grid{display:grid;grid-template-columns:clamp(220px,19vw,280px) minmax(0,1fr) clamp(280px,23vw,360px);gap:12px;padding:12px}
 .panel{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px;min-width:0}
 .panel h2{font-size:16px;margin:0 0 12px}.item{padding:10px;border:1px solid var(--border);border-radius:6px;margin-bottom:8px;background:var(--elev);overflow-wrap:anywhere}
@@ -97,7 +100,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",
 <button id="refresh">Refresh</button><button id="theme">Light</button></header>
 <div class="scrim" id="scrim"></div>
 <main class="grid">
-<aside class="panel" id="left"><h2>Projects / Threads</h2><div id="projects">memuat…</div>
+<aside class="panel" id="left"><h2>Projects / Threads</h2><input type="search" id="filter" placeholder="Filter project / PR…" aria-label="Filter project"><div id="projects">memuat…</div>
 <p><small id="feedNote" style="color:var(--mut)"></small></p></aside>
 <section class="panel"><h2>Thread</h2><div id="transcript"></div>
 <div class="item" id="approvalCard"><b>Approval required — record-only</b><div id="approvalBody"></div>
@@ -110,19 +113,24 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",
 </main>
 <script>
 const $=id=>document.getElementById(id), icon={running:'● Running',passed:'✓ Passed',pending:'◷ Pending',failed:'× Failed',stale:'◴ Stale',offline:'○ Offline'};
-let approval=null, decided=false;
+let approval=null, decided=false, feedCache=null;
+const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function renderProjects(){const q=($('filter').value||'').toLowerCase();const ps=(feedCache.projects||[]).filter(p=>JSON.stringify(p).toLowerCase().includes(q));
+$('projects').innerHTML=ps.length?ps.map(p=>`<div class="item" tabindex="0" data-repo="${esc(p.repo||'')}" data-pr="${esc(p.pr||'')}"><b>${esc(p.name)}</b>${p.pr?' #'+esc(p.pr):''}<small>${esc(p.thread||'')}</small><span class="st ${esc(p.status)}">${icon[p.status]||esc(p.status)}</span><small>${esc(p.note||'')}</small>${p.url?`<small><a href="${esc(p.url)}" target="_blank" rel="noopener">Buka PR ↗</a></small>`:''}</div>`).join(''):'<div class="empty">Tidak ada project cocok filter.</div>';
+document.querySelectorAll('#projects .item').forEach(el=>{const jump=()=>{document.querySelectorAll('#gates .item').forEach(g=>g.classList.toggle('hl',g.dataset.repo===el.dataset.repo&&g.dataset.pr===el.dataset.pr));const t=document.querySelector('#gates .item.hl');if(t)t.scrollIntoView({behavior:'smooth',block:'center'});close()};el.onclick=jump;el.onkeydown=e=>{if(e.key==='Enter')jump()}})}
 async function load(){
  const [s,f]=await Promise.all([fetch('/api/status').then(r=>r.json()),fetch('/api/feed').then(r=>r.json())]);
  $('fresh').textContent='freshness: '+new Date(s.ts*1000).toLocaleTimeString('id-ID')+' WIB';
- $('feedBadge').innerHTML='Feed: <b>'+f.source+'</b>';
- $('feedNote').textContent=f.source==='SAMPLE'?'Project/gate masih SAMPLE — feed nyata masuk via POST /hook (scheduler VM fallback 15m). Panel fleet/T3/resource REAL dari Oracle.':'Feed nyata dari hook, ts '+(f.ts||'-');
- $('projects').innerHTML=f.projects.map(p=>`<div class="item"><b>${p.name}</b><small>${p.thread||''}</small><span class="st ${p.status}">${icon[p.status]||p.status}</span><small>${p.note||''}</small></div>`).join('');
- $('transcript').innerHTML=(f.transcript||[]).map(t=>`<div class="item"><pre>${t}</pre></div>`).join('');
+ const age=f.ts?Math.round((Date.now()/1000-f.ts)/60):null, stale=age!==null&&age>30;
+ $('feedBadge').innerHTML='Feed: <b>'+esc(f.source)+(stale?' · STALE '+age+'m':'')+'</b>';
+ $('feedNote').textContent=f.source==='SAMPLE'?'Project/gate masih SAMPLE — feed nyata masuk via POST /hook (scheduler VM fallback 15m). Panel fleet/T3/resource REAL dari Oracle.':'Feed nyata dari hook'+(f.pr_total!==undefined?' · '+f.pr_total+' PR terbuka':'')+' · '+(f.ts?new Date(f.ts*1000).toLocaleString('id-ID')+' WIB':'-')+(stale?' · STALE >30m, scheduler fallback belum update':'');
+ feedCache=f; renderProjects();
+ $('transcript').innerHTML=(f.transcript||[]).length?(f.transcript).map(t=>`<div class="item"><pre>${esc(t).replace(/\(\+(\d+)\/(-\d+)\)/g,'( <span class="add">+$1</span> / <span class="del">$2</span> )')}</pre></div>`).join(''):'<div class="empty">Transcript kosong — menunggu feed hook.</div>';
  approval=f.approval;
- $('approvalBody').innerHTML=`<div class="kv"><span>Repo</span><b>${approval.repo}</b></div><div class="kv"><span>Branch</span><b>${approval.branch}</b></div><div class="kv"><span>SHA</span><b>${approval.sha}</b></div><div class="kv"><span>Diff</span><b>${approval.diff}</b></div><div class="kv"><span>Action</span><b>${approval.action}</b></div><small>${approval.note||''}</small>`;
+ $('approvalBody').innerHTML=`<div class="kv"><span>Repo</span><b>${esc(approval.repo)}</b></div><div class="kv"><span>Branch</span><b>${esc(approval.branch)}</b></div><div class="kv"><span>SHA</span><b>${esc(approval.sha)}</b></div><div class="kv"><span>Diff</span><b>${esc(approval.diff)}</b></div><div class="kv"><span>Action</span><b>${esc(approval.action)}</b></div><small>${esc(approval.note||'')}</small>`;
  $('fleet').innerHTML=[['Load',s.load.join(' / ')],['RAM available',s.mem_available_mb+' MB'],['Swap free',s.swap_free_mb+' MB'],['Disk free',s.disk_free],['T3 service',s.t3_service],['T3 HTTP',s.t3_http],['Executor',s.executor],['Uptime',s.uptime_s+'s']].map(([k,v])=>`<div class="kv"><span>${k}</span><b>${v}</b></div>`).join('');
- $('gates').innerHTML=f.gates.map(g=>`<div class="item"><b>${g.name}</b> <span class="st ${g.status}">${icon[g.status]||g.status}</span><small>${g.note||''}</small></div>`).join('');
- $('containers').innerHTML=s.containers.map(c=>`<div class="item">${c}</div>`).join('')||'<div class="item">—</div>';
+ $('gates').innerHTML=(f.gates||[]).length?f.gates.map(g=>`<div class="item" data-repo="${esc(g.repo||'')}" data-pr="${esc(g.pr||'')}"><b>${esc(g.name)}</b> <span class="st ${esc(g.status)}">${icon[g.status]||esc(g.status)}</span><small>${esc(g.note||'')}</small></div>`).join(''):'<div class="empty">Tidak ada gate aktif.</div>';
+ $('containers').innerHTML=s.containers.map(c=>`<div class="item">${esc(c)}</div>`).join('')||'<div class="item">—</div>';
 }
 async function decide(v){ if(decided||!approval)return; decided=true;
  $('approveBtn').disabled=$('rejectBtn').disabled=true; $('decisionState').textContent='◷ Mencatat…';
@@ -131,7 +139,7 @@ async function decide(v){ if(decided||!approval)return; decided=true;
   $('decisionState').textContent=(v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+d.id;
  }catch(e){decided=false;$('approveBtn').disabled=$('rejectBtn').disabled=false;$('decisionState').textContent='× Gagal mencatat, coba lagi';}}
 $('approveBtn').onclick=()=>decide('approve'); $('rejectBtn').onclick=()=>decide('reject');
-$('refresh').onclick=load;
+$('refresh').onclick=load; $('filter').oninput=()=>feedCache&&renderProjects();
 $('theme').onclick=()=>{const h=document.documentElement,n=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=n;$('theme').textContent=n==='dark'?'Light':'Dark'};
 const close=()=>{$('left').classList.remove('open');$('scrim').classList.remove('open')};
 $('menuBtn').onclick=()=>{$('left').classList.add('open');$('scrim').classList.add('open')}; $('scrim').onclick=close;

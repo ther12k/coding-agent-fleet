@@ -36,3 +36,11 @@ sudo tailscale serve --https=8444 off
 sudo systemctl disable --now orbital
 # atau restore orbital.py.bak-pre-ui-* lalu restart orbital
 ```
+
+## Feed nyata (collector VM)
+`collector.py` di VM (scheduler fallback 15m, bukan realtime) mengumpulkan PR terbuka
++ CI via `gh` (Luma, bikinpakeai, Velqu, A Browser, ORBITAL) lalu POST ke `/hook`
+via SSH ke localhost Oracle (TryCloudflare memblokir curl VM 403). Token hook hanya
+di env Oracle + `hook.env` VM mode 600, tidak pernah di repo/chat/log. Badge UI jadi
+REAL-FEED + timestamp; stale >30m ditandai. Skor Dot/Gemini hanya dari `scores.json`
+lokal VM bila ada — tidak diinvent.
