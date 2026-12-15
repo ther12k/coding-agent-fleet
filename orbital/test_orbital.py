@@ -305,6 +305,17 @@ class Dot89Regression(HttpAuthDecision):
         self.assertEqual(saved[0]["pr"], 1)  # PR in server identity/dedupe record
         code, body2 = self.req("POST", "/api/decision", self.dec, self.op)
         self.assertTrue(body2.get("deduped"))
+    def test_malformed_pr_types_rejected(self):
+        # True == 1 and 1.0 == 1: strict type(pr) is int required everywhere
+        for bad in (True, False, 1.0, "1", None, 0, -1, 10**7):
+            f = good_feed(); f["approval"]["pr"] = bad
+            self.assertIsNone(orbital.validate_feed(f), f"approval pr={bad!r}")
+            f = good_feed(); f["projects"][0]["pr"] = bad
+            self.assertIsNone(orbital.validate_feed(f), f"project pr={bad!r}")
+        self.assertEqual(self.req("POST", "/hook", good_feed(), self.hook)[0], 200)
+        for bad in (True, False, 1.0, "1", None):
+            self.assertEqual(self.req("POST", "/api/decision", dict(self.dec, pr=bad), self.op)[0], 409, f"decision pr={bad!r}")
+        self.assertFalse(os.path.exists(orbital.DECISIONS))
     def test_feed_without_pr_rejected_decisions_disabled(self):
         f = good_feed(); del f["approval"]["pr"]
         self.assertEqual(self.req("POST", "/hook", f, self.hook)[0], 400)

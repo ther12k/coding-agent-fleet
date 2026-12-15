@@ -94,7 +94,7 @@ def _item(d):
         if not (isinstance(d["repo"], str) and REPO_RE.match(d["repo"])): return None
         o["repo"] = d["repo"]
     if "pr" in d:
-        if not isinstance(d["pr"], int) or isinstance(d["pr"], bool) or not (0 < d["pr"] < 10**7): return None
+        if type(d["pr"]) is not int or not (0 < d["pr"] < 10**7): return None
         o["pr"] = d["pr"]
     if "sha" in d:
         if not (isinstance(d["sha"], str) and SHA_RE.match(d["sha"])): return None
@@ -139,8 +139,7 @@ def validate_feed(d, now=None):
         if "note" in ap and not _s(ap["note"], 500): return None
         # PR identity is mandatory: a feed without a verified positive PR
         # number carries no decidable approval (decisions disabled).
-        if not (isinstance(ap.get("pr"), int) and not isinstance(ap.get("pr"), bool)
-                and 0 < ap["pr"] < 10**7): return None
+        if not (type(ap.get("pr")) is int and 0 < ap["pr"] < 10**7): return None
         ap = {"repo": ap["repo"], "pr": ap["pr"], "branch": ap["branch"], "sha": ap["sha"],
               "additions": ap["additions"], "deletions": ap["deletions"],
               "diff": f"+{ap['additions']} / -{ap['deletions']}",
@@ -446,6 +445,10 @@ class H(BaseHTTPRequestHandler):
                 ap = f.get("approval")
                 if f.get("source") != "REAL-FEED" or f.get("state") != "FRESH" or not ap:
                     return self.sendb(409, '{"error":"no fresh server-held approval"}')
+                # Strict PR type: True == 1 and 1.0 == 1 in Python, so
+                # equality alone would accept malformed identities.
+                if type(d.get("pr")) is not int or not (0 < d["pr"] < 10**7):
+                    return self.sendb(409, '{"error":"approval mismatch (pr type)"}')
                 want = {"repo": ap["repo"], "pr": ap["pr"], "branch": ap["branch"], "sha": ap["sha"],
                         "action": ap["action"], "additions": ap["additions"],
                         "deletions": ap["deletions"]}
