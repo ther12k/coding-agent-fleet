@@ -344,9 +344,6 @@ console.log(JSON.stringify(out));"""
         # different PR -> different approval/dedupe key
         self.assertEqual(json.loads(r.stdout), [True, False, False, False, False, False])
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
 def good_queue(**kw):
     d = {"collected_at": int(time.time()),
          "counts": {"queued": 1, "running": 1, "suspect": 0, "done": 2, "failed": 0, "cancelled": 0},
@@ -404,9 +401,10 @@ class QueueHttp(HttpAuthDecision):
         self.assertEqual(q["jobs"][0]["heartbeat_age_s"], 700)
         self.assertNotIn("SECRET", body)
     def test_hook_invalid_queue_rejected(self):
+        # invalid optional snapshot keeps last valid; core feed still lands
         code, _ = self.req("POST", "/hook", good_feed(queue={"bogus": 1}),
                            {"Authorization": "Bearer hook-test"})
-        self.assertEqual(code, 400)
+        self.assertEqual(code, 200)
 
 def good_mailbox(**kw):
     d = {"collected_at": int(time.time()), "messages": [
@@ -456,4 +454,7 @@ class MailboxHttp(HttpAuthDecision):
         code, body = self.req("POST", "/api/mailbox/compose",
                               {"recipient": "mui", "subject": "x", "body": "y"},
                               {"X-Orbital-Operator": "op-test"})
-        self.assertEqual(code, 503)  # backend not configured: honest, no fake send
+        self.assertEqual(code, 403)  # separate send permission required, no fake send
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

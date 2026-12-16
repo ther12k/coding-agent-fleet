@@ -235,7 +235,7 @@ def validate_queue(d, now=None):
     for k in ("load1", "mem_avail_gib", "tmp_pct"):
         v = pr.get(k)
         if v is not None:
-            if not isinstance(v, (int, float)) or isinstance(v, bool): return None
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or v!=v or v in (float("inf"),float("-inf")) or not (0<=v<=100000): return None
             cpr[k] = round(float(v), 2)
     return {"source": "REAL-QUEUE", "collected_at": ca, "as_of": ca,
             "counts": cc, "capacity": ccap, "pressure": cpr, "jobs": cj}
@@ -254,6 +254,9 @@ def queue_projection(now=None):
         return {"source": "INVALID", "state": "OFFLINE", "as_of": None,
                 "counts": {}, "capacity": {}, "pressure": {}, "jobs": []}
     d["state"] = "FRESH" if now - d["collected_at"] <= FEED_MAX_AGE else "STALE"
+    for j in d.get("jobs", []):
+        if isinstance(j.get("heartbeat_age_s"), (int, float)):
+            j["heartbeat_age_s"] += max(0, now - d["collected_at"])
     return d
 
 PERSONAS = {"muse", "muse-anak", "mia-mia", "mui", "dot", "gemini"}
@@ -307,6 +310,9 @@ def mailbox_projection(now=None):
     if d is None:
         return {"source": "INVALID", "state": "OFFLINE", "as_of": None, **empty}
     d["state"] = "FRESH" if now - d["collected_at"] <= FEED_MAX_AGE else "STALE"
+    for j in d.get("jobs", []):
+        if isinstance(j.get("heartbeat_age_s"), (int, float)):
+            j["heartbeat_age_s"] += max(0, now - d["collected_at"])
     return d
 
 HTML = r"""<!doctype html><html lang="id" data-theme="dark"><head><meta charset="utf-8">
@@ -535,7 +541,7 @@ const list=msgs.filter(x=>mailboxTab==='inbox'?x.recipient==='muse':x.sender==='
 $('mailboxList').innerHTML=list.length?list.map(x=>`<div class="job"><div class="row"><b title="${esc(x.subject)}">${esc(x.subject)}</b><span class="st ${x.done?'passed':'pending'}">${x.done?'✓ Done':'◷ Open'}</span></div><small>${esc(x.id)} · ${esc(x.sender)} → ${esc(x.recipient)} · ${new Date(x.ts*1000).toLocaleString('id-ID',{timeZone:'Asia/Jakarta'})} WIB</small></div>`).join('')
 :'<div class="empty"><b>Kosong</b>Tidak ada pesan di tab ini menurut snapshot mailbox.</div>'}
 async function loadMailbox(){try{const r=await authFetch('/api/mailbox');if(!r.ok)throw new Error('HTTP '+r.status);mailboxCache=await r.json();renderMailbox()}
-catch(e){$('mailboxState').textContent='OFFLINE';$('mailboxList').innerHTML='<div class="empty"><b>Mailbox offline</b>Endpoint belum tersedia ('+esc(e.message)+').</div>'}}
+catch(e){mailboxCache=null;$('mbSend').disabled=true;$('mailboxState').textContent='OFFLINE';$('mailboxList').innerHTML='<div class="empty"><b>Mailbox offline</b>Endpoint belum tersedia ('+esc(e.message)+').</div>'}}
 document.querySelectorAll('[data-mtab]').forEach(b=>b.onclick=()=>{mailboxTab=b.dataset.mtab;document.querySelectorAll('[data-mtab]').forEach(x=>x.classList.toggle('primary',x===b));renderMailbox()});
 $('mbSend').onclick=async()=>{const body={recipient:$('mbTo').value,subject:$('mbSubject').value,body:$('mbBody').value};
 try{const r=await authFetch('/api/mailbox/compose',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -642,10 +648,7 @@ class H(BaseHTTPRequestHandler):
                 d = validate_feed(payload)
                 q = validate_queue(payload["queue"]) if isinstance(payload, dict) and "queue" in payload else None
                 mb = validate_mailbox(payload["mailbox"]) if isinstance(payload, dict) and "mailbox" in payload else None
-                if isinstance(payload, dict) and "queue" in payload and q is None:
-                    d = None
-                if isinstance(payload, dict) and "mailbox" in payload and mb is None:
-                    d = None
+                # invalid optional snapshot: keep last valid, core feed still lands
             except Exception:
                 d, q, mb = None, None, None
             if d is None:
@@ -664,13 +667,16 @@ class H(BaseHTTPRequestHandler):
             # Proxy to the SAME mailbox backend (owns auth/audit/kill-switch);
             # ORBITAL never stores mailbox credentials or duplicates audit.
             url = _env("ORBITAL_MAILBOX_COMPOSE_URL")
+            send_tok = _env("ORBITAL_MAILBOX_SEND_TOKEN")
+            if not send_tok or not _authed(self.headers.get("X-Orbital-Send", ""), send_tok):
+                return self.sendb(403, '{"error":"separate send permission required"}')
             if not url:
                 return self.sendb(503, '{"error":"mailbox compose backend not configured"}')
             try:
                 d = json.loads(raw)
             except Exception:
                 return self.sendb(400, '{"error":"bad json"}')
-            if not isinstance(d, dict) or d.get("recipient") not in (PERSONAS - {"muse"}) \
+            if not isinstance(d, dict) or not isinstance(d.get("recipient"), str) or d.get("recipient") not in (PERSONAS - {"muse"}) \
                or not _s(d.get("subject"), 200) or not d["subject"] \
                or not _s(d.get("body"), 8000) or not d["body"]:
                 return self.sendb(400, '{"error":"bad compose"}')
@@ -680,8 +686,10 @@ class H(BaseHTTPRequestHandler):
                                  "subject": d["subject"], "body": d["body"]}).encode(),
                 headers={"Content-Type": "application/json",
                          "Authorization": "Bearer " + _env("ORBITAL_MAILBOX_TOKEN")})
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *a, **k): return None
             try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                with urllib.request.build_opener(_NoRedirect).open(req, timeout=15) as resp:
                     return self.sendb(resp.status, resp.read(65536))
             except Exception:
                 return self.sendb(502, '{"error":"mailbox backend unreachable"}')

@@ -126,6 +126,8 @@ def mailbox_snapshot(now=None):
         msgs = raw["messages"] if isinstance(raw, dict) else raw
     except Exception:
         return None
+    if not isinstance(msgs, list):
+        return None
     out = []
     for m in msgs[-200:]:
         if not isinstance(m, dict):
