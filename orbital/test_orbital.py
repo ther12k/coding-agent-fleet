@@ -346,3 +346,114 @@ console.log(JSON.stringify(out));"""
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+def good_queue(**kw):
+    d = {"collected_at": int(time.time()),
+         "counts": {"queued": 1, "running": 1, "suspect": 0, "done": 2, "failed": 0, "cancelled": 0},
+         "capacity": {"native_used": 1, "external_used": 0, "slots_used": 1, "max_running": 6,
+                      "external_cap": 4, "worker_cap": 4, "watcher_cap": 1, "reserve_cap": 1},
+         "pressure": {"level": 1, "load1": 13.0, "mem_avail_gib": 1.2, "tmp_pct": 86.0},
+         "jobs": [{"id": "abc123", "dedupe": "x-1", "owner_thread": "owner", "priority": 0,
+                   "category": "worker", "title": "Job", "status": "running", "created": 1,
+                   "attempts": 1, "dispatcher": "agent-dispatcher-1", "lease_until": 9999999999,
+                   "heartbeat_age_s": 700, "claim_token": "SECRET", "brief": "hidden"}]}
+    d.update(kw); return d
+
+class QueueProjection(unittest.TestCase):
+    def test_validate_whitelist_strips_secrets(self):
+        q = orbital.validate_queue(good_queue())
+        self.assertIsNotNone(q)
+        self.assertNotIn("claim_token", q["jobs"][0])
+        self.assertNotIn("brief", q["jobs"][0])
+        self.assertEqual(q["counts"]["running"], 1)
+    def test_invalid_rejected(self):
+        self.assertIsNone(orbital.validate_queue(good_queue(jobs=[{"id": "x"}])))
+        bad = good_queue(); bad["jobs"][0]["priority"] = True
+        self.assertIsNone(orbital.validate_queue(bad))
+        bad = good_queue(); bad["pressure"]["level"] = 9
+        self.assertIsNone(orbital.validate_queue(bad))
+    def test_collector_snapshot_whitelist(self):
+        import tempfile as tf
+        with tf.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"jobs": [{"id": "j1", "dedupe": "d", "owner_thread": "o", "priority": 1,
+                                 "category": "worker", "title": "T", "status": "running",
+                                 "created": 1, "attempts": 1, "owner_dispatcher": "disp",
+                                 "lease_until": int(time.time()) + 900, "claim_token": "S",
+                                 "brief": "B"}]}, f)
+            path = f.name
+        os.environ["ORBITAL_QUEUE_STATE"] = path
+        try:
+            q = collector.queue_snapshot()
+        finally:
+            del os.environ["ORBITAL_QUEUE_STATE"]; os.unlink(path)
+        self.assertEqual(q["counts"]["running"], 1)
+        self.assertNotIn("claim_token", json.dumps(q))
+        self.assertIsNotNone(orbital.validate_queue(q))
+
+class QueueHttp(HttpAuthDecision):
+    def test_queue_auth_and_hook_roundtrip(self):
+        code, _ = self.req("GET", "/api/queue")
+        self.assertEqual(code, 401)
+        code, body = self.req("POST", "/hook", good_feed(queue=good_queue()),
+                              {"Authorization": "Bearer hook-test"})
+        self.assertEqual(code, 200, body)
+        code, body = self.req("GET", "/api/queue", None, {"X-Orbital-Operator": "op-test"})
+        self.assertEqual(code, 200)
+        q = body if isinstance(body, dict) else json.loads(body)
+        self.assertEqual(q["state"], "FRESH")
+        self.assertEqual(q["jobs"][0]["heartbeat_age_s"], 700)
+        self.assertNotIn("SECRET", body)
+    def test_hook_invalid_queue_rejected(self):
+        code, _ = self.req("POST", "/hook", good_feed(queue={"bogus": 1}),
+                           {"Authorization": "Bearer hook-test"})
+        self.assertEqual(code, 400)
+
+def good_mailbox(**kw):
+    d = {"collected_at": int(time.time()), "messages": [
+        {"id": "m1", "sender": "mui", "recipient": "muse", "subject": "Halo",
+         "ts": int(time.time()), "thread_id": "m1", "done": False, "body": "SECRET"},
+        {"id": "m2", "sender": "muse", "recipient": "dot", "subject": "Review",
+         "ts": int(time.time()), "done": True}]}
+    d.update(kw); return d
+
+class MailboxProjection(unittest.TestCase):
+    def test_validate_whitelist_counts(self):
+        m = orbital.validate_mailbox(good_mailbox())
+        self.assertIsNotNone(m)
+        self.assertNotIn("body", m["messages"][0])
+        self.assertEqual(m["counts"], {"total": 2, "inbox": 1, "sent": 1, "unread": 1})
+        self.assertEqual(m["audit_by_sender"], {"mui": 1, "muse": 1})
+    def test_invalid_persona_rejected(self):
+        bad = good_mailbox(); bad["messages"][0]["sender"] = "evil"
+        self.assertIsNone(orbital.validate_mailbox(bad))
+    def test_collector_snapshot(self):
+        import tempfile as tf
+        with tf.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump([{"id": "x1", "sender": "mia-mia", "recipient": "muse",
+                        "subject": "S", "ts": int(time.time()), "body": "B"}], f)
+            path = f.name
+        os.environ["ORBITAL_MAILBOX_SNAPSHOT"] = path
+        try:
+            m = collector.mailbox_snapshot()
+        finally:
+            del os.environ["ORBITAL_MAILBOX_SNAPSHOT"]; os.unlink(path)
+        self.assertNotIn("body", json.dumps(m))
+        self.assertIsNotNone(orbital.validate_mailbox(m))
+
+class MailboxHttp(HttpAuthDecision):
+    def test_mailbox_auth_hook_roundtrip_compose_gated(self):
+        code, _ = self.req("GET", "/api/mailbox")
+        self.assertEqual(code, 401)
+        code, body = self.req("POST", "/hook", good_feed(mailbox=good_mailbox()),
+                              {"Authorization": "Bearer hook-test"})
+        self.assertEqual(code, 200, body)
+        code, body = self.req("GET", "/api/mailbox", None, {"X-Orbital-Operator": "op-test"})
+        self.assertEqual(code, 200)
+        self.assertNotIn("SECRET", body)
+        code, _ = self.req("POST", "/api/mailbox/compose",
+                           {"recipient": "mui", "subject": "x", "body": "y"})
+        self.assertEqual(code, 401)
+        code, body = self.req("POST", "/api/mailbox/compose",
+                              {"recipient": "mui", "subject": "x", "body": "y"},
+                              {"X-Orbital-Operator": "op-test"})
+        self.assertEqual(code, 503)  # backend not configured: honest, no fake send
