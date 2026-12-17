@@ -7,6 +7,11 @@ os.environ["ORBITAL_OPERATOR_TOKEN"] = "op-test"
 import orbital, collector
 
 SHA = "a" * 40
+# Sentinel: default on-disk paths captured before any test class runs.
+# Integration tests must never write these; asserted in Dot76Regression.
+DEFAULT_PATHS = {n: getattr(orbital, n) for n in ("FEED", "QUEUE", "MAILBOX", "DECISIONS")}
+DEFAULT_SENTINEL = {n: (open(p, "rb").read() if os.path.exists(p) else None)
+                    for n, p in DEFAULT_PATHS.items()}
 
 def good_feed(**kw):
     d = {"collected_at": int(time.time()), "pr_total": 1,
@@ -59,6 +64,8 @@ class HttpAuthDecision(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         orbital.FEED = os.path.join(cls.tmp, "feed.json")
+        orbital.QUEUE = os.path.join(cls.tmp, "queue.json")
+        orbital.MAILBOX = os.path.join(cls.tmp, "mailbox.json")
         orbital.DECISIONS = os.path.join(cls.tmp, "decisions.json")
         from http.server import ThreadingHTTPServer
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), orbital.H)
@@ -455,6 +462,83 @@ class MailboxHttp(HttpAuthDecision):
                               {"recipient": "mui", "subject": "x", "body": "y"},
                               {"X-Orbital-Operator": "op-test"})
         self.assertEqual(code, 403)  # separate send permission required, no fake send
+
+class Dot76Regression(HttpAuthDecision):
+    def test_compose_wired_send_permission_and_confirm(self):
+        html = orbital.HTML
+        self.assertIn("mbSendToken", html)            # separate send permission input
+        self.assertIn("'X-Orbital-Send':sendTok", html)  # actually sent by browser
+        self.assertIn("confirm('Kirim mailbox ke '", html)  # click-to-confirm
+        self.assertIn("$('mbBody').disabled=!composeOk", html)  # read-only when unconfigured
+        # backend_configured needs full send path, not URL alone
+        for k in ("ORBITAL_MAILBOX_COMPOSE_URL", "ORBITAL_MAILBOX_SEND_TOKEN", "ORBITAL_MAILBOX_TOKEN"):
+            os.environ.pop(k, None)
+        self.assertFalse(orbital._compose_configured())
+        os.environ["ORBITAL_MAILBOX_COMPOSE_URL"] = "http://127.0.0.1:9/x"
+        try:
+            self.assertFalse(orbital._compose_configured())
+            m = orbital.validate_mailbox(good_mailbox())
+            self.assertFalse(m["compose"]["backend_configured"])
+        finally:
+            del os.environ["ORBITAL_MAILBOX_COMPOSE_URL"]
+    def test_old_mailbox_producer_ts_ages_stale_not_fresh(self):
+        import tempfile as tf
+        old = int(time.time()) - 7200
+        with tf.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"collected_at": old, "messages": [
+                {"id": "x1", "sender": "mui", "recipient": "muse",
+                 "subject": "S", "ts": old}]}, f)
+            path = f.name
+        os.environ["ORBITAL_MAILBOX_SNAPSHOT"] = path
+        try:
+            m = collector.mailbox_snapshot()
+        finally:
+            del os.environ["ORBITAL_MAILBOX_SNAPSHOT"]; os.unlink(path)
+        self.assertEqual(m["collected_at"], old)  # producer ts, not polling now
+        v = orbital.validate_mailbox(m)
+        self.assertEqual(orbital.feed_state(v), "STALE")
+    def test_malformed_optional_isolated_core_and_other_land(self):
+        # collector: malformed entries never raise
+        import tempfile as tf
+        with tf.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump([{"id": "bad", "sender": "mui", "recipient": "muse",
+                        "subject": "S", "ts": "bukan-angka"},
+                       {"id": "ok", "sender": "mui", "recipient": "muse",
+                        "subject": "S2", "ts": int(time.time())}], f)
+            path = f.name
+        os.environ["ORBITAL_MAILBOX_SNAPSHOT"] = path
+        try:
+            m = collector._safe(collector.mailbox_snapshot)
+        finally:
+            del os.environ["ORBITAL_MAILBOX_SNAPSHOT"]; os.unlink(path)
+        self.assertEqual([x["id"] for x in m["messages"]], ["ok"])
+        self.assertIsNone(collector._safe(lambda: (_ for _ in ()).throw(ValueError())))
+        # hook: invalid queue + valid mailbox -> core feed AND mailbox land
+        code, _ = self.req("POST", "/hook",
+                           good_feed(queue={"bogus": 1}, mailbox=good_mailbox()),
+                           {"Authorization": "Bearer hook-test"})
+        self.assertEqual(code, 200)
+        op = {"X-Orbital-Operator": "op-test"}
+        self.assertEqual(self.req("GET", "/api/feed", headers=op)[1]["source"], "REAL-FEED")
+        mb = self.req("GET", "/api/mailbox", headers=op)[1]
+        self.assertEqual(mb["counts"]["total"], 2)
+        # and the reverse: valid queue + invalid mailbox
+        code, _ = self.req("POST", "/hook",
+                           good_feed(queue=good_queue(), mailbox={"bogus": 1}),
+                           {"Authorization": "Bearer hook-test"})
+        self.assertEqual(code, 200)
+        q = self.req("GET", "/api/queue", headers=op)[1]
+        self.assertEqual(q["counts"]["running"], 1)
+    def test_integration_paths_isolated_sentinel_untouched(self):
+        for n in ("FEED", "QUEUE", "MAILBOX", "DECISIONS"):
+            self.assertTrue(getattr(orbital, n).startswith(self.tmp), n)
+        code, _ = self.req("POST", "/hook",
+                           good_feed(queue=good_queue(), mailbox=good_mailbox()),
+                           {"Authorization": "Bearer hook-test"})
+        self.assertEqual(code, 200)
+        for n, p in DEFAULT_PATHS.items():
+            now = open(p, "rb").read() if os.path.exists(p) else None
+            self.assertEqual(now, DEFAULT_SENTINEL[n], f"default {n} path was written by tests")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

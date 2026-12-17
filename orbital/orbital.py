@@ -260,6 +260,13 @@ def queue_projection(now=None):
     return d
 
 PERSONAS = {"muse", "muse-anak", "mia-mia", "mui", "dot", "gemini"}
+def _compose_configured():
+    """Compose is only advertised when the full send path exists: backend
+    URL + separate send permission token + backend credential. Otherwise
+    the panel is honestly read-only instead of writable-but-always-403."""
+    return bool(_env("ORBITAL_MAILBOX_COMPOSE_URL")
+                and _env("ORBITAL_MAILBOX_SEND_TOKEN")
+                and _env("ORBITAL_MAILBOX_TOKEN"))
 def _mmsg(d):
     if not isinstance(d, dict): return None
     if not _s(d.get("id"), 64) or not d["id"]: return None
@@ -294,12 +301,12 @@ def validate_mailbox(d, now=None):
                        "unread": sum(1 for m in inbox if not m.get("done"))},
             "audit_by_sender": audit, "messages": cm,
             "compose": {"personas": sorted(PERSONAS - {"muse"}),
-                        "backend_configured": bool(_env("ORBITAL_MAILBOX_COMPOSE_URL"))}}
+                        "backend_configured": _compose_configured()}}
 def mailbox_projection(now=None):
     now = int(now or time.time())
     empty = {"counts": {}, "audit_by_sender": {}, "messages": [],
              "compose": {"personas": sorted(PERSONAS - {"muse"}),
-                         "backend_configured": bool(_env("ORBITAL_MAILBOX_COMPOSE_URL"))}}
+                         "backend_configured": _compose_configured()}}
     try:
         raw = json.load(open(MAILBOX))
     except FileNotFoundError:
@@ -412,7 +419,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",
 <div id="mailboxList"><div class="skel"></div></div>
 <h2 style="margin-top:16px">Compose persona</h2>
 <div class="actions"><select id="mbTo" aria-label="Recipient persona"></select>
-<input id="mbSubject" placeholder="Subject" aria-label="Subject" style="flex:2"></div>
+<input id="mbSubject" placeholder="Subject" aria-label="Subject" style="flex:2">
+<input type="password" id="mbSendToken" placeholder="Send permission token (terpisah)" aria-label="Send permission token"></div>
 <textarea id="mbBody" rows="3" placeholder="Body — terkirim via backend mailbox yang sama, audit di backend" aria-label="Body" style="width:100%;font:inherit;color:var(--text);background:var(--elev);border:1px solid var(--border);border-radius:6px;padding:8px 12px"></textarea>
 <div class="actions"><button class="primary" id="mbSend">Kirim via mailbox backend</button></div>
 <p><small class="mut" id="mbNote">Standalone mailbox-ui tetap ada (mobile/passkey). Panel ini tidak menduplikasi auth/kill-switch/audit.</small></p>
@@ -533,8 +541,9 @@ $('mailboxState').textContent=(m.state||'OFFLINE')+(m.as_of?' · '+new Date(m.as
 const c=m.counts||{};
 $('mailboxCounts').innerHTML=[['Inbox',c.inbox],['Sent',c.sent],['Unread',c.unread],['Total',c.total]].map(([k,v])=>`<span class="badge">${esc(k)} <b>${esc(v??'-')}</b></span>`).join('');
 const sel=$('mbTo');if(sel&&!sel.options.length)(m.compose?.personas||[]).forEach(p=>{const o=document.createElement('option');o.value=o.textContent=p;sel.appendChild(o)});
-$('mbSend').disabled=!(m.compose&&m.compose.backend_configured);
-if(!(m.compose&&m.compose.backend_configured))$('mbNote').textContent='Compose backend belum dikonfigurasi di ORBITAL (ORBITAL_MAILBOX_COMPOSE_URL) — panel read-only jujur, pakai mailbox-ui standalone. Tidak ada kiriman palsu.';
+const composeOk=!!(m.compose&&m.compose.backend_configured);
+$('mbSend').disabled=!composeOk;$('mbTo').disabled=!composeOk;$('mbSubject').disabled=!composeOk;$('mbBody').disabled=!composeOk;$('mbSendToken').disabled=!composeOk;
+if(!composeOk)$('mbNote').textContent='Compose belum terkonfigurasi penuh (backend URL + send token + credential) — panel read-only jujur, pakai mailbox-ui standalone. Tidak ada kiriman palsu.';
 const msgs=m.messages||[];
 if(mailboxTab==='audit'){$('mailboxList').innerHTML=Object.entries(m.audit_by_sender||{}).map(([k,v])=>`<div class="kv"><span>${esc(k)}</span><b>${esc(v)} pesan</b></div>`).join('')||'<div class="empty"><b>Audit kosong</b></div>';return}
 const list=msgs.filter(x=>mailboxTab==='inbox'?x.recipient==='muse':x.sender==='muse');
@@ -543,8 +552,13 @@ $('mailboxList').innerHTML=list.length?list.map(x=>`<div class="job"><div class=
 async function loadMailbox(){try{const r=await authFetch('/api/mailbox');if(!r.ok)throw new Error('HTTP '+r.status);mailboxCache=await r.json();renderMailbox()}
 catch(e){mailboxCache=null;$('mbSend').disabled=true;$('mailboxState').textContent='OFFLINE';$('mailboxList').innerHTML='<div class="empty"><b>Mailbox offline</b>Endpoint belum tersedia ('+esc(e.message)+').</div>'}}
 document.querySelectorAll('[data-mtab]').forEach(b=>b.onclick=()=>{mailboxTab=b.dataset.mtab;document.querySelectorAll('[data-mtab]').forEach(x=>x.classList.toggle('primary',x===b));renderMailbox()});
+$('mbSendToken').value=sessionStorage.getItem('orbitalSend')||'';
+$('mbSendToken').onchange=e=>sessionStorage.setItem('orbitalSend',e.target.value);
 $('mbSend').onclick=async()=>{const body={recipient:$('mbTo').value,subject:$('mbSubject').value,body:$('mbBody').value};
-try{const r=await authFetch('/api/mailbox/compose',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+const sendTok=$('mbSendToken').value.trim();
+if(!sendTok){$('mbNote').textContent='× Send permission token terpisah wajib diisi — operator token saja tidak cukup.';return}
+if(!confirm('Kirim mailbox ke '+body.recipient+'?\nSubject: '+body.subject))return;
+try{const r=await authFetch('/api/mailbox/compose',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Send':sendTok},body:JSON.stringify(body)});
 const d=await r.json();if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
 $('mbNote').textContent='Terkirim via backend mailbox: '+(d.id||'ok');$('mbBody').value='';loadMailbox()}
 catch(e){$('mbNote').textContent='× Gagal kirim: '+e.message}};
@@ -643,14 +657,22 @@ class H(BaseHTTPRequestHandler):
         if len(raw) != n:
             return self.sendb(400, '{"error":"truncated body"}')
         if self.path == "/hook":
+            payload = None
             try:
                 payload = json.loads(raw)
                 d = validate_feed(payload)
-                q = validate_queue(payload["queue"]) if isinstance(payload, dict) and "queue" in payload else None
-                mb = validate_mailbox(payload["mailbox"]) if isinstance(payload, dict) and "mailbox" in payload else None
-                # invalid optional snapshot: keep last valid, core feed still lands
             except Exception:
-                d, q, mb = None, None, None
+                d = None
+            # Each optional projection is validated in isolation: a
+            # malformed queue/mailbox snapshot keeps its last valid copy
+            # and never blocks the core feed or the other projection.
+            q = mb = None
+            if isinstance(payload, dict) and "queue" in payload:
+                try: q = validate_queue(payload["queue"])
+                except Exception: q = None
+            if isinstance(payload, dict) and "mailbox" in payload:
+                try: mb = validate_mailbox(payload["mailbox"])
+                except Exception: mb = None
             if d is None:
                 EVENTS.append({"ts": int(time.time()), "event": "feed rejected: invalid schema"})
                 return self.sendb(400, '{"error":"invalid feed schema"}')
