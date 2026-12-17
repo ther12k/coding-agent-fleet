@@ -1,0 +1,20 @@
+[Unit]
+Description=ORBITAL Console (monitor-only)
+After=network-online.target
+[Service]
+# Ganti USER dan path sesuai host. Token di orbital.env mode 600, TIDAK di repo:
+# ORBITAL_HOOK_TOKEN=...  ORBITAL_OPERATOR_TOKEN=...  (dua token berbeda)
+User=orbital
+WorkingDirectory=/opt/orbital
+ExecStart=/usr/bin/python3 /opt/orbital/orbital.py
+Environment=ORBITAL_PORT=3020
+Restart=on-failure
+RestartSec=5
+MemoryMax=300M
+CPUQuota=50%
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/orbital
+[Install]
+WantedBy=multi-user.target
