@@ -15,7 +15,13 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   (409) before any adapter call and audited.
 - **Heartbeat/stall**: heartbeat older than 30s => node `STALLED`
   (derived from timestamps, never a stored claim); commands to a
-  stalled node fail closed (503), adapter untouched.
+  stalled node fail closed (503), adapter untouched. A late heartbeat
+  cannot revive a stalled node under the same epoch (409): re-lease
+  is the only way back and increments the epoch.
+- **Adapter wait**: adapter calls run outside the hub lock (they may
+  wait up to 300s); heartbeat/lease stay responsive, and fencing is
+  re-validated after the call — a takeover during the wait fences the
+  result (409, audited, no session state persisted).
 - **Audit**: every lease/heartbeat-fence/command accept+reject appends
   an audit row (actor, action, node, session, epoch, ok, detail).
   No secrets, no prompt bodies in audit detail.

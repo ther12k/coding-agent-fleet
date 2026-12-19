@@ -89,15 +89,29 @@ class Hub:
             return {"node_id": node_id, "lease_epoch": epoch, "holder": holder}
 
     def heartbeat(self, node_id, holder, epoch):
-        with self.lock, self.db:
+        with self.lock:
             row = self._node(node_id)
             if row is None:
                 raise HubError(404, "unknown node")
             if row["holder"] != holder or row["lease_epoch"] != epoch:
-                self._audit(holder, "heartbeat", node_id, None, epoch, False, "fenced")
+                # Audit in its own transaction: raising inside `with self.db`
+                # would roll the audit row back.
+                with self.db:
+                    self._audit(holder, "heartbeat", node_id, None, epoch,
+                                False, "fenced")
                 raise HubError(409, "fenced: stale lease_epoch")
-            self.db.execute("UPDATE nodes SET heartbeat_at=? WHERE node_id=?",
-                            (self.now(), node_id))
+            if self.now() - row["heartbeat_at"] > STALL_AFTER:
+                # A late heartbeat must not revive a STALLED node under the
+                # same epoch: the holder must re-lease (epoch increments),
+                # so commands queued against the old epoch stay fenced.
+                with self.db:
+                    self._audit(holder, "heartbeat", node_id, None, epoch,
+                                False, "stalled: re-lease required")
+                raise HubError(409, "stalled: re-lease required")
+            with self.db:
+                self.db.execute(
+                    "UPDATE nodes SET heartbeat_at=? WHERE node_id=?",
+                    (self.now(), node_id))
             return {"node_id": node_id, "lease_epoch": epoch, "state": "live"}
 
     def node_state(self, node_id):
@@ -118,6 +132,7 @@ class Hub:
             raise HubError(400, "bad session_id")
         if action == "send" and not (text and isinstance(text, str)):
             raise HubError(400, "send requires text")
+        sid = session_id or ("s-" + uuid.uuid4().hex[:16])
         with self.lock:
             row = self._node(node_id)
             if row is None:
@@ -133,14 +148,25 @@ class Hub:
                     self._audit(actor, action, node_id, session_id, epoch,
                                 False, "node STALLED")
                 raise HubError(503, "node STALLED: heartbeat older than 30s")
-            sid = session_id or ("s-" + uuid.uuid4().hex[:16])
-            try:
-                result = self.adapter(action, node_id, sid, text)
-            except Exception as e:  # adapter failure: honest, audited
+        # Adapter call OUTSIDE the lock: it may wait up to 300s, and
+        # heartbeat/lease/node_state must stay responsive meanwhile.
+        try:
+            result = self.adapter(action, node_id, sid, text)
+        except Exception as e:  # adapter failure: honest, audited
+            with self.lock, self.db:
+                self._audit(actor, action, node_id, sid, epoch, False,
+                            f"adapter error: {type(e).__name__}")
+            raise HubError(502, f"adapter error: {type(e).__name__}")
+        with self.lock:
+            # Re-validate fencing after the adapter wait: a takeover or
+            # re-lease during the call fences this result — it is not
+            # persisted as session state under the stale epoch.
+            row = self._node(node_id)
+            if row is None or row["lease_epoch"] != epoch:
                 with self.db:
                     self._audit(actor, action, node_id, sid, epoch, False,
-                                f"adapter error: {type(e).__name__}")
-                raise HubError(502, f"adapter error: {type(e).__name__}")
+                                "fenced during adapter call")
+                raise HubError(409, "fenced: lease changed during adapter call")
             state = {"start": "idle", "send": "idle", "status": None,
                      "stop": "closed", "resume": "idle"}[action]
             with self.db:

@@ -40,24 +40,30 @@ OPERATOR_ID = _env("ORBITAL_OPERATOR_ID") or "operator"
 EXECUTOR_ON = _env("ORBITAL_EXECUTOR") == "1"
 EXECUTOR_STATE = "ON" if EXECUTOR_ON else "OFF"
 _hub = None
+_hub_lock = threading.Lock()
 def hub():
+    # ThreadingHTTPServer: concurrent first requests must not build two
+    # Hub instances (two SQLite connections / split lease state).
     global _hub
-    if _hub is None:
-        from hub import Hub
-        import subprocess as _sp
-        def adapter(action, node, sid, text):
-            # Pi node via ACP session manager (proven ACP-over-SSH route).
-            # Command template from env, argv list, no shell.
-            tmpl = _env("ORBITAL_PI_ADAPTER_CMD")
-            if not tmpl:
-                raise RuntimeError("adapter not configured")
-            argv = json.loads(tmpl) + [action, sid] + ([text] if text else [])
-            r = _sp.run(argv, capture_output=True, text=True, timeout=300)
-            if r.returncode != 0:
-                raise RuntimeError("adapter exit %d" % r.returncode)
-            return {"stdout": r.stdout.strip()[-2000:]}
-        _hub = Hub(os.path.join(BASE, "hub.db"), adapter)
-    return _hub
+    if _hub is not None:
+        return _hub
+    with _hub_lock:
+        if _hub is None:
+            from hub import Hub
+            import subprocess as _sp
+            def adapter(action, node, sid, text):
+                # Pi node via ACP session manager (proven ACP-over-SSH route).
+                # Command template from env, argv list, no shell.
+                tmpl = _env("ORBITAL_PI_ADAPTER_CMD")
+                if not tmpl:
+                    raise RuntimeError("adapter not configured")
+                argv = json.loads(tmpl) + [action, sid] + ([text] if text else [])
+                r = _sp.run(argv, capture_output=True, text=True, timeout=300)
+                if r.returncode != 0:
+                    raise RuntimeError("adapter exit %d" % r.returncode)
+                return {"stdout": r.stdout.strip()[-2000:]}
+            _hub = Hub(os.path.join(BASE, "hub.db"), adapter)
+        return _hub
 
 def _authed(given, expected):
     return bool(expected) and bool(given) and hmac.compare_digest(str(given), expected)
