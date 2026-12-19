@@ -52,16 +52,24 @@ def _admit(sid, epoch, action):
                     adm0 = con.execute(
                         "SELECT claimed_at FROM in_flight WHERE op_id=?",
                         (shared0,)).fetchone()
+                    if adm0 is not None and adm0[0] is not None:
+                        con.rollback(); con.close()
+                        return None, "unknown"
                     recon0 = con.execute(
                         "SELECT disposition FROM reconciliations"
                         " WHERE op_id=?", (shared0,)).fetchone()
-                    if (adm0 is not None and adm0[0] is not None) or \
-                            (recon0 is not None
-                             and recon0[0] != "in_progress"):
+                    if recon0 is not None \
+                            and recon0[0] != "in_progress":
                         con.rollback(); con.close()
                         return None, "unknown"
             except Exception:
-                pass
+                # Lookup failure must not fall through to a lease
+                # rejection that clears a possible winner's marker.
+                try:
+                    con.rollback(); con.close()
+                except Exception:
+                    pass
+                return None, "unknown"
         # Admission requires the exact epoch AND a live lease: expiry
         # (heartbeat >30s, hub STALL_AFTER) fences even with no takeover.
         if row is None or row[0] != epoch or time.time() - row[1] > 30:
