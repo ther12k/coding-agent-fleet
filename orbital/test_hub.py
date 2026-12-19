@@ -372,6 +372,10 @@ class HubTest(unittest.TestCase):
                 "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
                 "admitted_at,op_id) VALUES(?,?,?,?,?)",
                 ("pi-laptop", "s1", 1, _t.time(), "b"*32))
+            self.hub.db.execute(
+                "INSERT INTO reconciliations VALUES(?,?,?,?,?,?,?)",
+                ("b"*32, "pi-laptop", "s1", 1, "send",
+                 "in_progress", _t.time()))
         r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
                            capture_output=True, text=True, env=env)
         # Child exit code is NOT forwarded: adapter-owned exit 10 +
@@ -383,7 +387,24 @@ class HubTest(unittest.TestCase):
                         " WHERE session_id='s1'").fetchone()[0]
         self.assertEqual(n, 1)  # retained: not proof action stopped
         con.close()
+        # Same admission cannot submit twice (single-use claim).
         env["FAKE_RC"] = "0"
+        r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 9)
+        self.assertEqual(parse_disposition(r.stderr, r.returncode),
+                         "rejected")
+        with self.hub.db:
+            self.hub.db.execute("DELETE FROM in_flight")
+            self.hub.db.execute("DELETE FROM reconciliations")
+            self.hub.db.execute(
+                "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
+                "admitted_at,op_id) VALUES(?,?,?,?,?)",
+                ("pi-laptop", "s1", 1, _t.time(), "b"*32))
+            self.hub.db.execute(
+                "INSERT INTO reconciliations VALUES(?,?,?,?,?,?,?)",
+                ("b"*32, "pi-laptop", "s1", 1, "send",
+                 "in_progress", _t.time()))
         r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0)
@@ -629,6 +650,10 @@ class HubTest(unittest.TestCase):
                 "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
                 "admitted_at,op_id) VALUES(?,?,?,?,?)",
                 ("pi-laptop", "s1", 1, _t.time(), "c"*32))
+            self.hub.db.execute(
+                "INSERT INTO reconciliations VALUES(?,?,?,?,?,?,?)",
+                ("c"*32, "pi-laptop", "s1", 1, "send",
+                 "in_progress", _t.time()))
         r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0)
@@ -636,6 +661,16 @@ class HubTest(unittest.TestCase):
         self.assertEqual(parse_disposition(r.stderr, r.returncode),
                          "completed")
         env["FAKE_RC"] = "3"
+        env["ORBITAL_OP_ID"] = "e"*32
+        with self.hub.db:
+            self.hub.db.execute(
+                "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
+                "admitted_at,op_id) VALUES(?,?,?,?,?)",
+                ("pi-laptop", "s1", 1, _t.time(), "e"*32))
+            self.hub.db.execute(
+                "INSERT INTO reconciliations VALUES(?,?,?,?,?,?,?)",
+                ("e"*32, "pi-laptop", "s1", 1, "send",
+                 "in_progress", _t.time()))
         r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 10)
@@ -672,6 +707,11 @@ class HubTest(unittest.TestCase):
             return {"echo": action}
         with self.assertRaises(ValueError):
             Hub(os.path.join(self.dir, "pos.db"), pos, now=self.clock)
+        def pos_kw(action, node, sid, text, epoch, op_id, /, **kw):
+            return {"echo": action}
+        with self.assertRaises(ValueError):
+            Hub(os.path.join(self.dir, "pos2.db"), pos_kw,
+               now=self.clock)
 
     def test_pi_adapter_delayed_after_reconcile_no_marker(self):
         # Admission rows gone (reconciled): delayed adapter with a

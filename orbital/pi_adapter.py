@@ -21,7 +21,7 @@ def _disposition(disp):
     # confirmed completion as outcome-unknown).
     print(f"\nORBITAL_DISPOSITION={disp}", file=sys.stderr)
 
-def _admit(sid, epoch):
+def _admit(sid, epoch, action):
     """Shared fencing authority: epoch check + in-flight registration in
     one BEGIN IMMEDIATE transaction, serialized against lease takeover
     (same SQLite store). Either admission commits before takeover (the
@@ -66,6 +66,24 @@ def _admit(sid, epoch):
         if adm is None or adm[0] != node or adm[1] != sid \
                 or adm[2] != epoch:
             con.rollback(); con.close(); return None
+        # Admission is single-use and action-bound: a retained marker
+        # (unknown/completed_uncommitted) must not authorize a second
+        # submission of the same op.
+        cols = [r[1] for r in con.execute("PRAGMA table_info(in_flight)")]
+        if "claimed_at" not in cols:
+            con.execute(
+                "ALTER TABLE in_flight ADD COLUMN claimed_at REAL")
+        recon = con.execute(
+            "SELECT action, disposition FROM reconciliations"
+            " WHERE op_id=?", (op_id,)).fetchone()
+        if recon is None or recon[0] != action \
+                or recon[1] != "in_progress":
+            con.rollback(); con.close(); return None
+        cur = con.execute(
+            "UPDATE in_flight SET claimed_at=strftime('%s','now')"
+            " WHERE op_id=? AND claimed_at IS NULL", (op_id,))
+        if cur.rowcount != 1:
+            con.rollback(); con.close(); return None
         con.commit()
     except Exception:
         return None
@@ -96,7 +114,7 @@ def main():
     if not mgr:  # validate config BEFORE admission strands a marker
         print("ORBITAL_ACP_SESSION not configured", file=sys.stderr)
         _disposition("rejected"); return 2
-    cleanup = _admit(sid, epoch)
+    cleanup = _admit(sid, epoch, action)
     if cleanup is None:
         print("fenced: stale lease_epoch or lease expired", file=sys.stderr)
         _disposition("rejected"); return 9

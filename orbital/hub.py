@@ -81,6 +81,13 @@ class Hub:
             # Positional-only op_id also fails: hub calls by keyword.
             raise ValueError(
                 "adapter must accept op_id= (shared operation identity)")
+        try:
+            inspect.signature(adapter).bind(
+                "send", "node", "sid", "text", 1, op_id="0" * 32)
+        except (TypeError, ValueError) as e:
+            raise ValueError(
+                "adapter must bind (action,node,sid,text,epoch,"
+                f"op_id=): {e}") from e
         self.adapter = adapter
         self.db_path = db_path
         self.instance_id = uuid.uuid4().hex
@@ -141,6 +148,9 @@ class Hub:
             if "active_at" not in cols:  # owner liveness heartbeat
                 self.db.execute(
                     "ALTER TABLE in_flight ADD COLUMN active_at REAL")
+            if "claimed_at" not in cols:  # adapter claimed admission once
+                self.db.execute(
+                    "ALTER TABLE in_flight ADD COLUMN claimed_at REAL")
 
     def _audit(self, actor, action, node_id, session_id, epoch, ok, detail):
         self.db.execute(
@@ -423,12 +433,21 @@ class Hub:
                     # went stale) must reconcile instead of 409ing
                     # forever, once the operator confirms outcome.
                     flight = self.db.execute(
-                        "SELECT owner_id, active_at FROM in_flight"
-                        " WHERE op_id=?", (op_id,)).fetchone()
+                        "SELECT owner_id, active_at, admitted_at"
+                        " FROM in_flight WHERE op_id=?",
+                        (op_id,)).fetchone()
+                    # Stale heartbeat alone is not a fence (paused
+                    # owner/adapter, legacy NULL-owner row): a foreign
+                    # or legacy op also stays live until admission is
+                    # older than the max adapter wait (330s).
                     live_elsewhere = flight is not None and \
-                        flight[0] not in (None, self.instance_id) and \
-                        flight[1] is not None and \
-                        time.time() - flight[1] <= STALL_AFTER
+                        flight[0] != self.instance_id and (
+                            flight[0] is None
+                            or (flight[1] is not None and
+                                time.time() - flight[1] <= STALL_AFTER)
+                            or time.time() - flight[2] <= 330) \
+                        and not (flight[0] is None
+                                 and time.time() - flight[2] > 330)
                     if op_id in self._active_ops or live_elsewhere:
                         self.db.rollback()
                         raise HubError(
@@ -497,7 +516,11 @@ class Hub:
         hb_stop = threading.Event()
         hb = threading.Thread(target=self._active_heartbeat,
                               args=(flight_id, hb_stop), daemon=True)
-        hb.start()
+        try:
+            hb.start()
+        except Exception:
+            pass  # active set + admission-age guard still protect;
+            # a heartbeat thread failure must not strand admission
         try:
             try:
                 # Shared operation identity (enforced at Hub init):
@@ -649,10 +672,9 @@ class Hub:
             hb_stop.set()
             with self.lock:
                 self._active_ops.discard(flight_id)
-            if not retain:
-                with self.lock, self.db:
-                    self.db.execute("DELETE FROM in_flight WHERE op_id=?",
-                                    (flight_id,))
+            # No finally delete: retain=False only after the success
+            # commit or rejection cleanup already deleted the marker
+            # atomically; a redundant write could mask the 502.
 
     def audit_tail(self, limit=50):
         with self.lock:
