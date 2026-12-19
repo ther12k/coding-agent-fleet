@@ -7,7 +7,15 @@ ORBITAL_NODE + ORBITAL_HUB_DB (executor-side fencing: epoch is checked
 against the hub store at the point of mutation; mismatch/unreadable
 fails closed before any ACP call).
 Permission deny always. No shell; argv list only."""
-import os, sqlite3, subprocess, sys, time, uuid
+import os, re, sqlite3, subprocess, sys, time, uuid
+
+def _disposition(disp):
+    """Adapter-owned terminal disposition sentinel, written to stderr
+    AFTER any forwarded child output so it is the last word: child
+    exit codes (incl. 2/9 after submission) never speak for the
+    adapter. Only 'rejected' (explicit pre-submission, no effect)
+    clears the drain marker hub-side."""
+    print(f"ORBITAL_DISPOSITION={disp}", file=sys.stderr)
 
 def _admit(sid, epoch):
     """Shared fencing authority: epoch check + in-flight registration in
@@ -37,18 +45,32 @@ def _admit(sid, epoch):
             con.execute("ALTER TABLE in_flight ADD COLUMN node_id TEXT")
         if "op_id" not in cols:
             con.execute("ALTER TABLE in_flight ADD COLUMN op_id TEXT")
-        op_id = uuid.uuid4().hex
-        con.execute(
-            "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
-            "admitted_at,op_id) VALUES(?,?,?,strftime('%s','now'),?)",
-            (node, sid, epoch, op_id))
+        # Shared operation identity: when the hub passes its flight_id
+        # (ORBITAL_OP_ID), register under that exact identity. If the
+        # hub's drain row already exists, this adapter adds NO second
+        # row and cleanup must not delete the hub's row before the hub
+        # ledger commit; reconcile by op_id clears the one identity.
+        shared = os.environ.get("ORBITAL_OP_ID", "")
+        op_id = shared if re.fullmatch(r"[0-9a-f]{32}", shared) \
+            else uuid.uuid4().hex
+        exists = con.execute(
+            "SELECT COUNT(*) FROM in_flight WHERE op_id=?",
+            (op_id,)).fetchone()[0]
+        if not exists:
+            con.execute(
+                "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
+                "admitted_at,op_id) VALUES(?,?,?,strftime('%s','now'),?)",
+                (node, sid, epoch, op_id))
         con.commit()
     except Exception:
         return None
     def cleanup():
         try:
-            con.execute("DELETE FROM in_flight WHERE op_id=?", (op_id,))
-            con.commit(); con.close()
+            if not exists:  # shared hub row is hub-owned, not ours
+                con.execute("DELETE FROM in_flight WHERE op_id=?",
+                            (op_id,))
+                con.commit()
+            con.close()
         except Exception:
             pass
     return cleanup
@@ -57,19 +79,24 @@ def main():
     action, sid = sys.argv[1], sys.argv[2]
     text = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
     if len(sys.argv) <= 4:
-        print("epoch required", file=sys.stderr); return 9
+        print("epoch required", file=sys.stderr)
+        _disposition("rejected"); return 9
     try:
         epoch = int(sys.argv[4])
     except ValueError:
-        print("bad epoch", file=sys.stderr); return 9
+        print("bad epoch", file=sys.stderr)
+        _disposition("rejected"); return 9
     if action not in ("start", "send", "status", "stop", "resume"):
-        print("bad action", file=sys.stderr); return 2
+        print("bad action", file=sys.stderr)
+        _disposition("rejected"); return 2
     mgr = os.environ.get("ORBITAL_ACP_SESSION")
     if not mgr:  # validate config BEFORE admission strands a marker
-        print("ORBITAL_ACP_SESSION not configured", file=sys.stderr); return 2
+        print("ORBITAL_ACP_SESSION not configured", file=sys.stderr)
+        _disposition("rejected"); return 2
     cleanup = _admit(sid, epoch)
     if cleanup is None:
-        print("fenced: stale lease_epoch or lease expired", file=sys.stderr); return 9
+        print("fenced: stale lease_epoch or lease expired", file=sys.stderr)
+        _disposition("rejected"); return 9
     env = dict(os.environ)
     if os.environ.get("ORBITAL_ACP_REGISTRY"):
         env["ACP_AGENTS_JSON"] = os.environ["ORBITAL_ACP_REGISTRY"]
@@ -89,7 +116,8 @@ def main():
     elif action == "resume":
         argv = [sys.executable, mgr, "resume", sid]
     else:
-        print("bad action", file=sys.stderr); return 2
+        print("bad action", file=sys.stderr)
+        _disposition("rejected"); return 2
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=330,
                            env=env)
@@ -97,14 +125,23 @@ def main():
         # Outcome unknown: retain drain marker for reconciliation.
         print("adapter outcome unknown: timeout, drain retained",
               file=sys.stderr)
+        _disposition("unknown")
         return 10
     sys.stdout.write(r.stdout[-2000:]); sys.stderr.write(r.stderr[-500:])
-    if r.returncode == 0 or action == "status":
-        # Confirmed completion (or read-only status): release marker.
-        # Generic nonzero after submission is NOT proof the remote
-        # action stopped, so the marker is retained for reconciliation.
+    if r.returncode == 0:
+        # Confirmed completion: release our marker (hub row, when
+        # shared, clears at hub ledger commit).
         cleanup()
-    return r.returncode
+        _disposition("completed")
+        return 0
+    # Any child nonzero after submission — including 2/9, which the
+    # manager may return for its own failures — is outcome-unknown,
+    # never an adapter rejection. Remap to adapter-owned exit 10 and
+    # retain the marker; the child code is noted, not forwarded.
+    print(f"adapter outcome unknown: manager exit {r.returncode}, "
+          "drain retained", file=sys.stderr)
+    _disposition("unknown")
+    return 10
 
 if __name__ == "__main__":
     sys.exit(main())

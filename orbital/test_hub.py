@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 import os, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from hub import Hub, HubError, AdapterUnknown, AdapterRejected, STALL_AFTER
+from hub import (Hub, HubError, AdapterUnknown, AdapterRejected,
+                 STALL_AFTER, parse_disposition)
 
 class Clock:
     def __init__(self): self.t = 1000.0
@@ -365,7 +366,10 @@ class HubTest(unittest.TestCase):
                               "pi_adapter.py")
         r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
                            capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 3)
+        # Child exit code is NOT forwarded: adapter-owned exit 10 +
+        # explicit unknown disposition.
+        self.assertEqual(r.returncode, 10)
+        self.assertIn("ORBITAL_DISPOSITION=unknown", r.stderr)
         con = sqlite3.connect(os.path.join(self.dir, "hub.db"))
         n = con.execute("SELECT COUNT(*) FROM in_flight"
                         " WHERE session_id='s1'").fetchone()[0]
@@ -379,6 +383,109 @@ class HubTest(unittest.TestCase):
         n = con.execute("SELECT COUNT(*) FROM in_flight"
                         " WHERE session_id='s1'").fetchone()[0]
         self.assertEqual(n, 0)  # confirmed completion releases
+
+    def test_disposition_sentinel_not_child_exit_code(self):
+        # Child-printed sentinel is not the adapter's: adapter writes
+        # its own AFTER forwarding child output, last one wins.
+        self.assertEqual(parse_disposition(
+            "ORBITAL_DISPOSITION=rejected\n"
+            "ORBITAL_DISPOSITION=unknown\n", 10), "unknown")
+        self.assertEqual(parse_disposition(
+            "ORBITAL_DISPOSITION=rejected\n", 9), "rejected")
+        self.assertEqual(parse_disposition(
+            "ORBITAL_DISPOSITION=rejected\n", 10), "unknown")
+        self.assertEqual(parse_disposition(
+            "ORBITAL_DISPOSITION=completed\n", 2), "unknown")
+        self.assertEqual(parse_disposition("", 2), "unknown")
+        self.assertEqual(parse_disposition("", 9), "unknown")
+        self.assertEqual(parse_disposition(
+            "ORBITAL_DISPOSITION=completed\n", 0), "completed")
+
+    def test_real_wrapper_shared_identity_child_2_9_unknown(self):
+        # Real wrapper (orbital.pi_adapter) + real pi_adapter.py +
+        # dummy manager exiting 2/9 AFTER submission: must be
+        # outcome-unknown (never pre-submission rejection), exactly
+        # ONE drain row under the shared hub op_id, reconcile clears
+        # it atomically and retry then succeeds.
+        import json, sqlite3, time as _t
+        os.environ["ORBITAL_HOOK_TOKEN"] = "hook-test"
+        os.environ["ORBITAL_OPERATOR_TOKEN"] = "op-test"
+        import orbital
+        fake = os.path.join(self.dir, "dummy_mgr.py")
+        with open(fake, "w") as f:
+            f.write("import os,sys; print('mgr out');"
+                    " sys.exit(int(os.environ['FAKE_RC']))\n")
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "pi_adapter.py")
+        os.environ["ORBITAL_PI_ADAPTER_CMD"] = json.dumps(
+            [sys.executable, script])
+        os.environ["ORBITAL_ACP_SESSION"] = fake
+        hub = Hub(os.path.join(self.dir, "hub.db"),
+                  lambda a, n, s, t, e, op_id=None: orbital.pi_adapter(
+                      a, n, s, t, e, op_id=op_id, base=self.dir))
+        hub.lease("pi-laptop", "h")
+        for rc in ("2", "9"):
+            os.environ["FAKE_RC"] = rc
+            with self.assertRaises(HubError) as e:
+                hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+            self.assertEqual(e.exception.code, 502)
+            self.assertIn("outcome unknown", e.exception.msg)
+            recon = hub.reconciliations()
+            self.assertEqual(len(recon), 1)
+            self.assertEqual(recon[0]["disposition"], "unknown")
+            con = sqlite3.connect(os.path.join(self.dir, "hub.db"))
+            rows = con.execute(
+                "SELECT op_id FROM in_flight WHERE session_id='s1'"
+            ).fetchall(); con.close()
+            # Shared identity: no second adapter-owned drain row.
+            self.assertEqual(rows, [(recon[0]["op_id"],)])
+            with self.assertRaises(HubError) as e:  # retry blocked
+                hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+            self.assertEqual(e.exception.code, 409)
+            hub.reconcile("h", recon[0]["op_id"], "discarded")
+            self.assertEqual(hub.reconciliations(), [])
+        os.environ["FAKE_RC"] = "0"
+        r = hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+        self.assertIn("mgr out", r["result"]["stdout"])
+        self.assertEqual(hub.reconciliations(), [])
+        con = sqlite3.connect(os.path.join(self.dir, "hub.db"))
+        n = con.execute("SELECT COUNT(*) FROM in_flight").fetchone()[0]
+        con.close()
+        self.assertEqual(n, 0)
+
+    def test_ledger_commit_failure_after_success_recoverable(self):
+        # Synthetic DB write failure at ledger commit AFTER confirmed
+        # downstream success: op must stay recoverable (marker + recon
+        # entry), retry blocked, reconcile applied persists session.
+        hub = Hub(os.path.join(self.dir, "dbfail.db"), self.adapter,
+                  now=self.clock)
+        hub.lease("pi-laptop", "h")
+        with hub.db:
+            hub.db.execute(
+                "CREATE TRIGGER fail_sessions BEFORE INSERT ON sessions"
+                " BEGIN SELECT RAISE(ABORT,'synthetic'); END")
+        with self.assertRaises(HubError) as e:
+            hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+        self.assertEqual(e.exception.code, 502)
+        self.assertIn("completed but uncommitted", e.exception.msg)
+        recon = hub.reconciliations()
+        self.assertEqual(len(recon), 1)
+        self.assertEqual(recon[0]["disposition"],
+                         "completed_uncommitted")
+        with self.assertRaises(HubError) as e:  # no repeat of the work
+            hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+        self.assertEqual(e.exception.code, 409)
+        with self.assertRaises(HubError) as e:  # takeover blocked too
+            hub.lease("pi-laptop", "other")
+        self.assertEqual(e.exception.code, 409)
+        with hub.db:
+            hub.db.execute("DROP TRIGGER fail_sessions")
+        hub.reconcile("h", recon[0]["op_id"], "applied")
+        row = hub.db.execute(
+            "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
+        self.assertEqual(row[0], "idle")
+        self.assertEqual(hub.reconciliations(), [])
+        self.assertEqual(hub.lease("pi-laptop", "other")["lease_epoch"], 2)
 
     def test_wal_mode(self):
         mode = self.hub.db.execute("PRAGMA journal_mode").fetchone()[0]

@@ -42,12 +42,26 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   `discarded` drops it), so a caller never repeats an action that
   already took effect. Adapter admission (pi_adapter) likewise
   requires exact epoch + live lease.
-- **Terminal disposition**: only a known rejection before any
-  executor effect (fenced/bad-config at the adapter boundary,
-  pi_adapter exit 2/9) or confirmed remote completion releases the
-  drain marker. Timeout and every generic nonzero/exception after
-  submission are outcome-unknown: marker retained + `unknown`
-  reconciliation entry until reconciled.
+- **Terminal disposition**: adapter-owned, separate from child exit
+  codes. pi_adapter emits an explicit disposition sentinel after
+  forwarding child output (`rejected|completed|unknown`); the wrapper
+  trusts only that sentinel (last one wins), never a raw exit code.
+  Only an explicit pre-submission rejection (fenced/bad-config, no
+  effect) or confirmed remote completion releases the drain marker.
+  A manager exiting 2/9 (or anything nonzero) after submission,
+  timeout, and missing/inconsistent sentinel are outcome-unknown:
+  marker retained + `unknown` reconciliation entry until reconciled.
+- **Shared operation identity**: hub admission mints the op_id and
+  passes it to the adapter (`ORBITAL_OP_ID`); hub and adapter share
+  ONE drain row under that identity — no second adapter-owned marker.
+  Reconcile by op_id clears the identity atomically.
+- **Recoverable until durable**: admission durably records the op
+  (`in_progress`) in the same transaction as the drain marker. After
+  confirmed downstream success the marker + op entry clear only
+  inside the durable ledger commit; a begin/write/commit failure
+  leaves the op `completed_uncommitted` and recoverable, retry and
+  takeover blocked until reconcile — work is never silently dropped
+  from the ledger and repeated.
 - **Stop honesty**: stop is close-after-completion, not an
   interrupt. Stop on a busy session fails fast (409, audited,
   "not interrupt; retry after in-flight op"); it never silently

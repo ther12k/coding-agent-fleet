@@ -12,7 +12,7 @@ Contract (Slice0, see EXECUTOR-CONTRACT.md):
 - Every accepted/rejected command appends an audit row (no secrets).
 Stdlib only. Executor stays OFF unless ORBITAL_EXECUTOR=1 (orbital.py).
 """
-import json, os, re, sqlite3, threading, time, uuid
+import inspect, json, os, re, sqlite3, threading, time, uuid
 
 STALL_AFTER = 30  # seconds without heartbeat -> STALLED
 NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -31,6 +31,29 @@ class AdapterRejected(Exception):
     validation at the adapter boundary): safe to release the drain
     marker. This is the ONLY adapter-failure class that releases it;
     every other failure is treated as outcome-unknown."""
+
+
+DISPOSITION_RE = re.compile(
+    r"^ORBITAL_DISPOSITION=(rejected|completed|unknown)\s*$", re.M)
+
+
+def parse_disposition(stderr, returncode):
+    """Adapter-owned terminal disposition, separate from child exit
+    codes. The adapter writes its sentinel AFTER forwarding child
+    output, so the LAST sentinel wins and a child printing the same
+    line (or exiting 2/9 after submission) cannot forge a rejection.
+    Missing/inconsistent sentinel fails closed as outcome-unknown:
+    only an explicit adapter rejection (exit 2/9, pre-submission)
+    clears, only confirmed completion (exit 0) succeeds."""
+    found = DISPOSITION_RE.findall(stderr or "")
+    if not found:
+        return "unknown"
+    disp = found[-1]
+    if disp == "rejected" and returncode in (2, 9):
+        return "rejected"
+    if disp == "completed" and returncode == 0:
+        return "completed"
+    return "unknown"
 
 
 class HubError(Exception):
@@ -301,8 +324,8 @@ class Hub:
         if owner is not None and owner[0] != node_id:
             fail(409, "session belongs to another node")
         recon = self.db.execute(
-            "SELECT COUNT(*) FROM reconciliations WHERE session_id=?",
-            (sid,)).fetchone()[0]
+            "SELECT COUNT(*) FROM reconciliations WHERE session_id=?"
+            " AND disposition != 'in_progress'", (sid,)).fetchone()[0]
         if recon:
             fail(409, "session has unresolved reconciliation: "
                       "resolve before retry")
@@ -319,6 +342,14 @@ class Hub:
             "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
             "admitted_at,op_id) VALUES(?,?,?,?,?)",
             (node_id, sid, epoch, self.now(), op_id))
+        # Durable operation identity from admission, in the SAME txn:
+        # if the post-adapter ledger commit fails (begin/write/commit),
+        # the op stays recoverable under this exact op_id instead of
+        # vanishing with the drain marker. Cleared only by a durable
+        # success commit, an explicit pre-effect rejection, or
+        # reconcile(applied|discarded).
+        self._record_recon(op_id, node_id, sid, epoch, action,
+                           "in_progress")
         return op_id
 
     def _record_recon(self, op_id, node_id, sid, epoch, action, disp):
@@ -349,6 +380,13 @@ class Hub:
                 if row is None:
                     self.db.rollback()
                     raise HubError(404, "unknown reconciliation op_id")
+                if row["disposition"] == "in_progress":
+                    # Admission identity only; the adapter call has not
+                    # reached a terminal disposition yet. Resolving now
+                    # would clear the drain marker mid-flight.
+                    self.db.rollback()
+                    raise HubError(409, "operation still in progress: "
+                                   "no terminal disposition to reconcile")
                 if resolution == "applied":
                     state = {"start": "idle", "send": "idle",
                              "status": None, "stop": "closed",
@@ -387,10 +425,27 @@ class Hub:
         retain = False
         try:
             try:
-                result = self.adapter(action, node_id, sid, text, epoch)
+                # Shared operation identity: adapters that accept op_id
+                # register under the hub's exact flight_id, so hub and
+                # adapter never leave two drain rows for one operation.
+                try:
+                    params = inspect.signature(self.adapter).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if "op_id" in params or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in params.values()):
+                    result = self.adapter(action, node_id, sid, text,
+                                          epoch, op_id=flight_id)
+                else:
+                    result = self.adapter(action, node_id, sid, text,
+                                          epoch)
             except AdapterRejected as e:
                 # Known rejection before any effect: marker releases.
                 with self.lock, self.db:
+                    self.db.execute(
+                        "DELETE FROM reconciliations WHERE op_id=?",
+                        (flight_id,))
                     self._audit(actor, action, node_id, sid, epoch, False,
                                 "adapter rejected before effect")
                 raise HubError(502, "adapter rejected before effect")
@@ -407,12 +462,19 @@ class Hub:
                                 f"op {flight_id}")
                 raise HubError(502, "adapter outcome unknown: drain "
                                f"retained, reconcile op {flight_id}")
+            # Adapter confirmed downstream success. From here the op is
+            # recoverable-or-committed, never silently dropped: retain
+            # the drain marker + durable op entry until the ledger
+            # commit below is durable. Any begin/write/commit failure
+            # leaves both in place for reconcile, so a retry cannot
+            # repeat work missing from the ledger.
+            retain = True
             with self.lock:
                 # Commit eligibility inside the write txn, re-read after
                 # acquiring it: epoch match AND lease not expired during
                 # the wait (expiry alone discards the result).
-                self.db.execute("BEGIN IMMEDIATE")
                 try:
+                    self.db.execute("BEGIN IMMEDIATE")
                     row = self._node(node_id)
                     if row is None or row["lease_epoch"] != epoch:
                         # Adapter confirmed success downstream but the
@@ -455,9 +517,43 @@ class Hub:
                             (sid, node_id, epoch, state, self.now()))
                     self._audit(actor, action, node_id, sid, epoch, True,
                                 "ok")
+                    # Marker + op entry clear inside the same durable
+                    # commit as the session state: no window where the
+                    # ledger committed but the op still blocks, and no
+                    # window where it cleared but the ledger did not.
+                    self.db.execute(
+                        "DELETE FROM in_flight WHERE op_id=?",
+                        (flight_id,))
+                    self.db.execute(
+                        "DELETE FROM reconciliations WHERE op_id=?",
+                        (flight_id,))
                     self.db.commit()
-                except Exception:
+                    retain = False
+                except HubError:
                     self.db.rollback(); raise
+                except Exception as e:
+                    # Begin/write/commit failure after confirmed
+                    # downstream success: roll back the partial ledger
+                    # write, keep marker + op entry (retain stays True),
+                    # best-effort relabel the durable entry, and surface
+                    # completed-but-uncommitted instead of dropping it.
+                    self.db.rollback()
+                    try:
+                        with self.db:
+                            self._record_recon(
+                                flight_id, node_id, sid, epoch, action,
+                                "completed_uncommitted")
+                            self._audit(
+                                actor, action, node_id, sid, epoch, False,
+                                "ledger commit failed after adapter "
+                                f"success: completed uncommitted op "
+                                f"{flight_id}")
+                    except Exception:
+                        pass  # in_progress entry + marker still retained
+                    raise HubError(
+                        502, "completed but uncommitted: ledger commit "
+                        f"failed, reconcile op {flight_id} before retry"
+                    ) from e
             return {"session_id": sid, "action": action, "result": result}
         finally:
             if not retain:

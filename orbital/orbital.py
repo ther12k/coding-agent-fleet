@@ -41,6 +41,44 @@ EXECUTOR_ON = _env("ORBITAL_EXECUTOR") == "1"
 EXECUTOR_STATE = "ON" if EXECUTOR_ON else "OFF"
 _hub = None
 _hub_lock = threading.Lock()
+
+def pi_adapter(action, node, sid, text, epoch, op_id=None, base=None):
+    """Pi node via ACP session manager (proven ACP-over-SSH route).
+    Command template from env, argv list, no shell. The hub's op_id is
+    passed through (ORBITAL_OP_ID) so hub and adapter share ONE
+    operation identity / drain row. Terminal state comes from the
+    adapter-owned disposition sentinel, never from child exit codes:
+    a manager exiting 2/9 after submission is outcome-unknown."""
+    from hub import AdapterUnknown, AdapterRejected, parse_disposition
+    tmpl = _env("ORBITAL_PI_ADAPTER_CMD")
+    if not tmpl:
+        # Known no-effect: nothing was submitted anywhere.
+        raise AdapterRejected("adapter not configured")
+    try:
+        argv = json.loads(tmpl) + [action, sid, text or "", str(epoch)]
+    except Exception:
+        raise AdapterRejected("adapter command template invalid")
+    env = dict(os.environ, ORBITAL_NODE=node,
+               ORBITAL_HUB_DB=os.path.join(base or BASE, "hub.db"))
+    if op_id:
+        env["ORBITAL_OP_ID"] = op_id
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=300, env=env)
+    except subprocess.TimeoutExpired:
+        raise AdapterUnknown("adapter timeout")
+    disp = parse_disposition(r.stderr, r.returncode)
+    if disp == "rejected":
+        # Explicit adapter pre-submission rejection: known no-effect,
+        # marker releases. Child exit codes alone never reach here.
+        raise AdapterRejected("adapter rejected before effect")
+    if disp != "completed":
+        # Outcome-unknown (incl. missing sentinel from an old adapter):
+        # remote effect unconfirmed, retain for reconciliation.
+        raise AdapterUnknown("adapter outcome unknown exit %d"
+                             % r.returncode)
+    return {"stdout": r.stdout.strip()[-2000:]}
+
 def hub():
     # ThreadingHTTPServer: concurrent first requests must not build two
     # Hub instances (two SQLite connections / split lease state).
@@ -49,32 +87,8 @@ def hub():
         return _hub
     with _hub_lock:
         if _hub is None:
-            from hub import Hub, AdapterUnknown, AdapterRejected
-            import subprocess as _sp
-            def adapter(action, node, sid, text, epoch):
-                # Pi node via ACP session manager (proven ACP-over-SSH route).
-                # Command template from env, argv list, no shell.
-                tmpl = _env("ORBITAL_PI_ADAPTER_CMD")
-                if not tmpl:
-                    raise RuntimeError("adapter not configured")
-                argv = json.loads(tmpl) + [action, sid, text or "", str(epoch)]
-                env = dict(os.environ, ORBITAL_NODE=node,
-                           ORBITAL_HUB_DB=os.path.join(BASE, "hub.db"))
-                try:
-                    r = _sp.run(argv, capture_output=True, text=True,
-                                timeout=300, env=env)
-                except _sp.TimeoutExpired:
-                    raise AdapterUnknown("adapter timeout")
-                if r.returncode in (2, 9):
-                    # pi_adapter pre-submission rejection (bad action/
-                    # config, fenced): known no-effect, marker releases.
-                    raise AdapterRejected("adapter exit %d" % r.returncode)
-                if r.returncode != 0:
-                    # Generic nonzero after submission (incl. exit 10
-                    # timeout): remote outcome unconfirmed, retain.
-                    raise AdapterUnknown("adapter exit %d" % r.returncode)
-                return {"stdout": r.stdout.strip()[-2000:]}
-            _hub = Hub(os.path.join(BASE, "hub.db"), adapter)
+            from hub import Hub
+            _hub = Hub(os.path.join(BASE, "hub.db"), pi_adapter)
         return _hub
 
 def _authed(given, expected):
