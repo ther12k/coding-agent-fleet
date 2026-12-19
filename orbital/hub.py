@@ -447,14 +447,16 @@ class Hub:
                         raise HubError(
                             409, "operation still in progress: "
                             "no terminal disposition to reconcile")
-                    if flight is not None and \
-                            flight[0] != self.instance_id and \
-                            not confirmed:
+                    if not confirmed:
+                        # Even same-Hub terminal in_progress needs
+                        # quiescence attestation: a failed unknown
+                        # relabel leaves in_progress while an executor
+                        # child may still act.
                         self.db.rollback()
                         raise HubError(
-                            409, "foreign in-progress op: reconcile "
-                            "requires confirm_terminated=True (old "
-                            "adapter can no longer submit)")
+                            409, "in-progress op: reconcile requires "
+                            "confirm_terminated=True (old adapter can "
+                            "no longer submit)")
                 if row["disposition"] == "unknown" and not confirmed:
                     # Unknown outcome: executor child may still be
                     # pending (outer timeout kills adapter, not

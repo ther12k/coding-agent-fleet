@@ -576,7 +576,8 @@ class HubTest(unittest.TestCase):
         with hub.db:
             hub.db.execute("DROP TRIGGER fail_sessions")
             hub.db.execute("DROP TRIGGER fail_relabel")
-        hub.reconcile("h", recon[0]["op_id"], "applied")
+        hub.reconcile("h", recon[0]["op_id"], "applied",
+                      confirm_terminated=True)
         self.assertEqual(hub.reconciliations(), [])
         row = hub.db.execute(
             "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
@@ -625,7 +626,8 @@ class HubTest(unittest.TestCase):
         self.assertEqual(n, 1)
         with hub.db:
             hub.db.execute("DROP TRIGGER fail_marker_delete")
-        hub.reconcile("h", recon[0]["op_id"], "discarded")
+        hub.reconcile("h", recon[0]["op_id"], "discarded",
+                      confirm_terminated=True)
         self.assertEqual(hub.reconciliations(), [])
         self.assertEqual(hub.lease("pi-laptop", "other")["lease_epoch"], 2)
 

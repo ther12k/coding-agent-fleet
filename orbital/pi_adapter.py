@@ -40,6 +40,28 @@ def _admit(sid, epoch, action):
         row = con.execute(
             "SELECT lease_epoch, heartbeat_at FROM nodes WHERE node_id=?",
             (node,)).fetchone()
+        # Existing claim / non-in_progress disposition is unknown
+        # BEFORE any lease-based rejection: an expired-lease duplicate
+        # must not emit rejected and clear the winner's marker.
+        shared0 = os.environ.get("ORBITAL_OP_ID", "")
+        if re.fullmatch(r"[0-9a-f]{32}", shared0):
+            try:
+                cols0 = [r[1] for r in
+                         con.execute("PRAGMA table_info(in_flight)")]
+                if "claimed_at" in cols0:
+                    adm0 = con.execute(
+                        "SELECT claimed_at FROM in_flight WHERE op_id=?",
+                        (shared0,)).fetchone()
+                    recon0 = con.execute(
+                        "SELECT disposition FROM reconciliations"
+                        " WHERE op_id=?", (shared0,)).fetchone()
+                    if (adm0 is not None and adm0[0] is not None) or \
+                            (recon0 is not None
+                             and recon0[0] != "in_progress"):
+                        con.rollback(); con.close()
+                        return None, "unknown"
+            except Exception:
+                pass
         # Admission requires the exact epoch AND a live lease: expiry
         # (heartbeat >30s, hub STALL_AFTER) fences even with no takeover.
         if row is None or row[0] != epoch or time.time() - row[1] > 30:
@@ -176,9 +198,15 @@ def main():
     if not _revalidate(sid, epoch, action):
         print("fenced at submission boundary", file=sys.stderr)
         _disposition("rejected"); return 9
+    def _fence_preexec():
+        # Last check in the child immediately before exec: a pause
+        # after _revalidate cannot carry submission past lease
+        # expiry/takeover without this re-check at the boundary.
+        if not _revalidate(sid, epoch, action):
+            os._exit(9)
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=320,
-                           env=env)
+                           env=env, preexec_fn=_fence_preexec)
     except subprocess.TimeoutExpired:
         # Outcome unknown: retain drain marker for reconciliation.
         print("adapter outcome unknown: timeout, drain retained",
