@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import os, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from hub import Hub, HubError, AdapterUnknown, STALL_AFTER
+from hub import Hub, HubError, AdapterUnknown, AdapterRejected, STALL_AFTER
 
 class Clock:
     def __init__(self): self.t = 1000.0
@@ -153,7 +153,15 @@ class HubTest(unittest.TestCase):
         finally:
             release.set()
         t.join(5)
-        self.assertEqual(outcome.get("code"), 502)  # honest adapter error
+        self.assertEqual(outcome.get("code"), 502)  # outcome unknown
+        # Generic failure after submission retains drain until reconciled.
+        with self.assertRaises(HubError) as e:
+            hub.lease("pi-laptop", "holder-b")
+        self.assertEqual(e.exception.code, 409)
+        recon = hub.reconciliations()
+        self.assertEqual(len(recon), 1)
+        self.assertEqual(recon[0]["disposition"], "unknown")
+        hub.reconcile("holder-a", recon[0]["op_id"], "discarded")
         self.assertEqual(hub.lease("pi-laptop", "holder-b")["lease_epoch"], 2)
 
     def test_stop_busy_honest_409_then_close_after_completion(self):
@@ -199,7 +207,18 @@ class HubTest(unittest.TestCase):
         rows = [a for a in hub.audit_tail() if a["action"] == "send"]
         self.assertEqual(len(rows), 1); self.assertFalse(rows[0]["ok"])
         self.assertIn("expired", rows[0]["detail"])
-        # In-flight drained despite rejection: re-lease can proceed.
+        # Completed-but-uncommitted: durable recon entry, retry and
+        # re-lease blocked until resolved (no repeat of the action).
+        recon = hub.reconciliations()
+        self.assertEqual(len(recon), 1)
+        self.assertEqual(recon[0]["disposition"], "completed_uncommitted")
+        with self.assertRaises(HubError) as e:
+            hub.lease("pi-laptop", "h")
+        self.assertEqual(e.exception.code, 409)
+        hub.reconcile("h", recon[0]["op_id"], "applied")
+        row = hub.db.execute(
+            "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
+        self.assertEqual(row[0], "idle")  # confirmed effect persisted
         self.assertEqual(hub.lease("pi-laptop", "h")["lease_epoch"], 2)
 
     def test_validation_rejections_audited_without_prompt(self):
@@ -312,6 +331,54 @@ class HubTest(unittest.TestCase):
                 self.hub.command("h", "send", "node-a", bad_epoch, "s1", "x")
             self.assertEqual(e.exception.code, 400)
 
+
+    def test_adapter_rejected_before_effect_releases_drain(self):
+        def rejecting(action, node, sid, text, epoch=None):
+            raise AdapterRejected("fenced")
+        hub = Hub(os.path.join(self.dir, "rej.db"), rejecting,
+                  now=self.clock)
+        hub.lease("pi-laptop", "holder-a")
+        with self.assertRaises(HubError) as e:
+            hub.command("holder-a", "send", "pi-laptop", 1, "s1", "hi")
+        self.assertEqual(e.exception.code, 502)
+        self.assertEqual(hub.reconciliations(), [])
+        self.assertEqual(hub.lease("pi-laptop", "holder-b")["lease_epoch"], 2)
+
+    def test_pi_adapter_nonzero_after_submission_retains_marker(self):
+        # Mocked adapter boundary: fake manager exits nonzero (remote
+        # outcome unconfirmed) -> pi_adapter must retain its marker;
+        # exit 0 (confirmed completion) releases it.
+        import subprocess, sqlite3
+        self.hub.lease("pi-laptop", "h")
+        # pi_adapter checks expiry against real time; refresh heartbeat.
+        import time as _t
+        with self.hub.db:
+            self.hub.db.execute("UPDATE nodes SET heartbeat_at=?",
+                                (_t.time(),))
+        fake = os.path.join(self.dir, "fake_mgr.py")
+        with open(fake, "w") as f:
+            f.write("import os,sys; sys.exit(int(os.environ['FAKE_RC']))\n")
+        env = dict(os.environ, ORBITAL_NODE="pi-laptop",
+                   ORBITAL_HUB_DB=os.path.join(self.dir, "hub.db"),
+                   ORBITAL_ACP_SESSION=fake, FAKE_RC="3")
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "pi_adapter.py")
+        r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 3)
+        con = sqlite3.connect(os.path.join(self.dir, "hub.db"))
+        n = con.execute("SELECT COUNT(*) FROM in_flight"
+                        " WHERE session_id='s1'").fetchone()[0]
+        self.assertEqual(n, 1)  # retained: not proof action stopped
+        con.execute("DELETE FROM in_flight"); con.commit(); con.close()
+        env["FAKE_RC"] = "0"
+        r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0)
+        con = sqlite3.connect(os.path.join(self.dir, "hub.db"))
+        n = con.execute("SELECT COUNT(*) FROM in_flight"
+                        " WHERE session_id='s1'").fetchone()[0]
+        self.assertEqual(n, 0)  # confirmed completion releases
 
     def test_wal_mode(self):
         mode = self.hub.db.execute("PRAGMA journal_mode").fetchone()[0]

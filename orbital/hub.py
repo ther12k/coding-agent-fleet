@@ -21,9 +21,16 @@ ACTIONS = {"start", "send", "status", "stop", "resume"}
 
 
 class AdapterUnknown(Exception):
-    """Adapter outcome unknown (e.g. timeout): executor work may still
-    be running, so the in-flight drain marker is retained until
-    manually reconciled after confirmed termination."""
+    """Adapter outcome unknown (e.g. timeout, or generic failure after
+    submission): executor work may still be running / may have taken
+    effect, so the drain marker is retained until reconciled."""
+
+
+class AdapterRejected(Exception):
+    """Known rejection BEFORE any executor effect (fenced, bad config,
+    validation at the adapter boundary): safe to release the drain
+    marker. This is the ONLY adapter-failure class that releases it;
+    every other failure is treated as outcome-unknown."""
 
 
 class HubError(Exception):
@@ -63,6 +70,11 @@ class Hub:
             CREATE TABLE IF NOT EXISTS in_flight(
               node_id TEXT, session_id TEXT NOT NULL,
               lease_epoch INTEGER NOT NULL, admitted_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS reconciliations(
+              op_id TEXT PRIMARY KEY, node_id TEXT NOT NULL,
+              session_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL,
+              action TEXT NOT NULL, disposition TEXT NOT NULL,
+              created_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS audit(
               id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
               actor TEXT NOT NULL, action TEXT NOT NULL, node_id TEXT,
@@ -288,6 +300,12 @@ class Hub:
             (sid,)).fetchone()
         if owner is not None and owner[0] != node_id:
             fail(409, "session belongs to another node")
+        recon = self.db.execute(
+            "SELECT COUNT(*) FROM reconciliations WHERE session_id=?",
+            (sid,)).fetchone()[0]
+        if recon:
+            fail(409, "session has unresolved reconciliation: "
+                      "resolve before retry")
         busy = self.db.execute(
             "SELECT COUNT(*) FROM in_flight WHERE session_id=?",
             (sid,)).fetchone()[0]
@@ -303,6 +321,59 @@ class Hub:
             (node_id, sid, epoch, self.now(), op_id))
         return op_id
 
+    def _record_recon(self, op_id, node_id, sid, epoch, action, disp):
+        """Caller holds lock; durable op identity + disposition."""
+        self.db.execute(
+            "INSERT OR REPLACE INTO reconciliations VALUES(?,?,?,?,?,?,?)",
+            (op_id, node_id, sid, epoch, action, disp, self.now()))
+
+    def reconciliations(self):
+        with self.lock:
+            return [dict(r) for r in self.db.execute(
+                "SELECT * FROM reconciliations ORDER BY created_at")]
+
+    def reconcile(self, actor, op_id, resolution):
+        """Resolve a retained op after confirming the remote outcome.
+        'applied': downstream effect confirmed, persist session state.
+        'discarded': confirmed no effect / superseded, drop it.
+        Either way the drain marker + reconciliation entry clear and
+        retry/takeover unblock. Audited; unknown op_id is 404."""
+        if resolution not in ("applied", "discarded"):
+            raise HubError(400, "resolution must be applied|discarded")
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.db.execute(
+                    "SELECT * FROM reconciliations WHERE op_id=?",
+                    (op_id,)).fetchone()
+                if row is None:
+                    self.db.rollback()
+                    raise HubError(404, "unknown reconciliation op_id")
+                if resolution == "applied":
+                    state = {"start": "idle", "send": "idle",
+                             "status": None, "stop": "closed",
+                             "resume": "idle"}[row["action"]]
+                    if state is not None:
+                        self.db.execute(
+                            "INSERT INTO sessions VALUES(?,?,?,?,?)"
+                            " ON CONFLICT(session_id) DO UPDATE SET"
+                            " state=excluded.state,"
+                            " lease_epoch=excluded.lease_epoch,"
+                            " updated_at=excluded.updated_at",
+                            (row["session_id"], row["node_id"],
+                             row["lease_epoch"], state, self.now()))
+                self.db.execute(
+                    "DELETE FROM in_flight WHERE op_id=?", (op_id,))
+                self.db.execute(
+                    "DELETE FROM reconciliations WHERE op_id=?", (op_id,))
+                self._audit(actor, row["action"], row["node_id"],
+                            row["session_id"], row["lease_epoch"], True,
+                            f"reconciled {resolution} op {op_id}")
+                self.db.commit()
+                return {"op_id": op_id, "resolution": resolution}
+            except Exception:
+                self.db.rollback(); raise
+
     def _command_locked(self, actor, action, node_id, epoch, sid, text):
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
@@ -317,26 +388,25 @@ class Hub:
         try:
             try:
                 result = self.adapter(action, node_id, sid, text, epoch)
-            except AdapterUnknown as e:
-                retain = True  # outcome unknown: drain marker stays
+            except AdapterRejected as e:
+                # Known rejection before any effect: marker releases.
                 with self.lock, self.db:
                     self._audit(actor, action, node_id, sid, epoch, False,
-                                "adapter outcome unknown: drain retained")
-                raise HubError(502, "adapter outcome unknown: "
-                               "drain retained until reconciled")
+                                "adapter rejected before effect")
+                raise HubError(502, "adapter rejected before effect")
             except Exception as e:
-                with self.lock:
-                    row = self._node(node_id)
-                    fenced = row is None or row["lease_epoch"] != epoch
-                    with self.db:
-                        self._audit(actor, action, node_id, sid, epoch,
-                                    False,
-                                    "fenced during adapter call" if fenced
-                                    else f"adapter error: {type(e).__name__}")
-                if fenced:
-                    raise HubError(
-                        409, "fenced: lease changed during adapter call")
-                raise HubError(502, f"adapter error: {type(e).__name__}")
+                # AdapterUnknown AND every generic failure after
+                # submission: remote outcome unconfirmed, NOT proof the
+                # action stopped. Retain drain + reconciliation entry.
+                retain = True
+                with self.lock, self.db:
+                    self._record_recon(flight_id, node_id, sid, epoch,
+                                       action, "unknown")
+                    self._audit(actor, action, node_id, sid, epoch, False,
+                                "adapter outcome unknown: drain retained "
+                                f"op {flight_id}")
+                raise HubError(502, "adapter outcome unknown: drain "
+                               f"retained, reconcile op {flight_id}")
             with self.lock:
                 # Commit eligibility inside the write txn, re-read after
                 # acquiring it: epoch match AND lease not expired during
@@ -345,19 +415,34 @@ class Hub:
                 try:
                     row = self._node(node_id)
                     if row is None or row["lease_epoch"] != epoch:
+                        # Adapter confirmed success downstream but the
+                        # hub cannot commit it: keep exact op identity
+                        # as completed-but-uncommitted, block retry.
+                        retain = True
+                        self._record_recon(flight_id, node_id, sid, epoch,
+                                           action,
+                                           "completed_uncommitted")
                         self._audit(actor, action, node_id, sid, epoch,
-                                    False, "fenced during adapter call")
+                                    False, "fenced during adapter call: "
+                                    f"completed uncommitted op {flight_id}")
                         self.db.commit()
                         raise HubError(
-                            409, "fenced: lease changed during adapter call")
+                            409, "fenced: lease changed during adapter "
+                            f"call; reconcile op {flight_id}")
                     if self.now() - row["heartbeat_at"] > STALL_AFTER:
+                        retain = True
+                        self._record_recon(flight_id, node_id, sid, epoch,
+                                           action,
+                                           "completed_uncommitted")
                         self._audit(actor, action, node_id, sid, epoch,
                                     False,
-                                    "lease expired during adapter call")
+                                    "lease expired during adapter call: "
+                                    f"completed uncommitted op {flight_id}")
                         self.db.commit()
                         raise HubError(
                             503, "lease expired during adapter call: "
-                            "result discarded, re-lease required")
+                            "completed but uncommitted, reconcile op "
+                            f"{flight_id} before retry")
                     state = {"start": "idle", "send": "idle", "status": None,
                              "stop": "closed", "resume": "idle"}[action]
                     if state is not None:

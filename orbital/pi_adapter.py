@@ -93,9 +93,17 @@ def main():
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=330,
                            env=env)
-    finally:
-        cleanup()
+    except subprocess.TimeoutExpired:
+        # Outcome unknown: retain drain marker for reconciliation.
+        print("adapter outcome unknown: timeout, drain retained",
+              file=sys.stderr)
+        return 10
     sys.stdout.write(r.stdout[-2000:]); sys.stderr.write(r.stderr[-500:])
+    if r.returncode == 0 or action == "status":
+        # Confirmed completion (or read-only status): release marker.
+        # Generic nonzero after submission is NOT proof the remote
+        # action stopped, so the marker is retained for reconciliation.
+        cleanup()
     return r.returncode
 
 if __name__ == "__main__":

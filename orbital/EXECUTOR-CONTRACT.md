@@ -33,9 +33,21 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   heartbeat stays responsive.
 - **Commit eligibility**: after the adapter wait, epoch must still
   match AND the lease must not have expired (heartbeat age) during
-  the call — expiry alone, with no takeover, discards the result
-  (503, audited, no session state persisted). Adapter admission
-  (pi_adapter) likewise requires exact epoch + live lease.
+  the call — expiry alone, with no takeover, fences the commit
+  (503, audited). Because the adapter already confirmed success
+  downstream, the op is kept as a durable
+  `completed_uncommitted` reconciliation entry (exact op_id) with
+  its drain marker: retry and takeover stay blocked until an
+  operator reconciles it (`applied` persists the session state,
+  `discarded` drops it), so a caller never repeats an action that
+  already took effect. Adapter admission (pi_adapter) likewise
+  requires exact epoch + live lease.
+- **Terminal disposition**: only a known rejection before any
+  executor effect (fenced/bad-config at the adapter boundary,
+  pi_adapter exit 2/9) or confirmed remote completion releases the
+  drain marker. Timeout and every generic nonzero/exception after
+  submission are outcome-unknown: marker retained + `unknown`
+  reconciliation entry until reconciled.
 - **Stop honesty**: stop is close-after-completion, not an
   interrupt. Stop on a busy session fails fast (409, audited,
   "not interrupt; retry after in-flight op"); it never silently

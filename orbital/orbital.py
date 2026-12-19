@@ -49,7 +49,7 @@ def hub():
         return _hub
     with _hub_lock:
         if _hub is None:
-            from hub import Hub, AdapterUnknown
+            from hub import Hub, AdapterUnknown, AdapterRejected
             import subprocess as _sp
             def adapter(action, node, sid, text, epoch):
                 # Pi node via ACP session manager (proven ACP-over-SSH route).
@@ -65,8 +65,14 @@ def hub():
                                 timeout=300, env=env)
                 except _sp.TimeoutExpired:
                     raise AdapterUnknown("adapter timeout")
+                if r.returncode in (2, 9):
+                    # pi_adapter pre-submission rejection (bad action/
+                    # config, fenced): known no-effect, marker releases.
+                    raise AdapterRejected("adapter exit %d" % r.returncode)
                 if r.returncode != 0:
-                    raise RuntimeError("adapter exit %d" % r.returncode)
+                    # Generic nonzero after submission (incl. exit 10
+                    # timeout): remote outcome unconfirmed, retain.
+                    raise AdapterUnknown("adapter exit %d" % r.returncode)
                 return {"stdout": r.stdout.strip()[-2000:]}
             _hub = Hub(os.path.join(BASE, "hub.db"), adapter)
         return _hub
@@ -664,7 +670,7 @@ class H(BaseHTTPRequestHandler):
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
-            from hub import Hub, AdapterUnknownError
+            from hub import Hub, AdapterUnknown, AdapterRejectedError
             try:
                 self.sendb(200, json.dumps(hub().node_state(self.path.rsplit("/",1)[1])))
             except HubError as e:
@@ -731,7 +737,7 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith("/api/hub/"):
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
-            from hub import Hub, AdapterUnknownError
+            from hub import Hub, AdapterUnknown, AdapterRejectedError
             try:
                 d = json.loads(raw)
                 h = hub()
