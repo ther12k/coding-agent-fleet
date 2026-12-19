@@ -7,7 +7,7 @@ ORBITAL_NODE + ORBITAL_HUB_DB (executor-side fencing: epoch is checked
 against the hub store at the point of mutation; mismatch/unreadable
 fails closed before any ACP call).
 Permission deny always. No shell; argv list only."""
-import os, re, sqlite3, subprocess, sys, time
+import os, re, sqlite3, subprocess, sys, threading, time
 
 def _disposition(disp):
     """Adapter-owned terminal disposition sentinel, written to stderr
@@ -206,21 +206,61 @@ def main():
     if not _revalidate(sid, epoch, action):
         print("fenced at submission boundary", file=sys.stderr)
         _disposition("rejected"); return 9
+    # Private launch-status pipe: preexec veto (manager never ran)
+    # is distinguishable from a manager that ran and exited 9.
+    launch_r, launch_w = os.pipe()
     def _fence_preexec():
-        # Last check in the child immediately before exec: a pause
-        # after _revalidate cannot carry submission past lease
-        # expiry/takeover without this re-check at the boundary.
+        # Last check in the child immediately before exec.
         if not _revalidate(sid, epoch, action):
+            os.write(launch_w, b"V")
             os._exit(9)
+        os.write(launch_w, b"K")
+    # Lease refresh while the admitted command runs: the adapter is
+    # the holder's agent, so a paused child / long send does not
+    # expire the lease under a legitimately admitted op. Refresh is
+    # epoch-guarded; a takeover epoch never gets refreshed by us.
+    hb_stop = threading.Event()
+    def _lease_refresh():
+        db = os.environ.get("ORBITAL_HUB_DB")
+        node = os.environ.get("ORBITAL_NODE")
+        while not hb_stop.wait(10):
+            try:
+                con = sqlite3.connect(db, timeout=5)
+                con.execute(
+                    "UPDATE nodes SET heartbeat_at=?"
+                    " WHERE node_id=? AND lease_epoch=?",
+                    (time.time(), node, epoch))
+                con.commit(); con.close()
+            except Exception:
+                pass
+    hb = threading.Thread(target=_lease_refresh, daemon=True)
+    try:
+        hb.start()
+    except Exception:
+        pass
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=320,
-                           env=env, preexec_fn=_fence_preexec)
+                           env=env, preexec_fn=_fence_preexec,
+                           pass_fds=(launch_w,))
     except subprocess.TimeoutExpired:
+        hb_stop.set(); os.close(launch_r); os.close(launch_w)
         # Outcome unknown: retain drain marker for reconciliation.
         print("adapter outcome unknown: timeout, drain retained",
               file=sys.stderr)
         _disposition("unknown")
         return 10
+    hb_stop.set()
+    os.close(launch_w)
+    os.set_blocking(launch_r, False)
+    try:
+        launch = os.read(launch_r, 1)
+    except Exception:
+        launch = b""
+    os.close(launch_r)
+    if launch == b"V":
+        print("fenced at exec boundary, manager never ran",
+              file=sys.stderr)
+        _disposition("rejected"); return 9
     sys.stdout.write(r.stdout[-2000:]); sys.stderr.write(r.stderr[-500:])
     if r.returncode == 0:
         # Confirmed completion: release our marker (hub row, when
