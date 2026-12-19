@@ -7,7 +7,7 @@ ORBITAL_NODE + ORBITAL_HUB_DB (executor-side fencing: epoch is checked
 against the hub store at the point of mutation; mismatch/unreadable
 fails closed before any ACP call).
 Permission deny always. No shell; argv list only."""
-import os, sqlite3, subprocess, sys
+import os, sqlite3, subprocess, sys, time, uuid
 
 def _admit(sid, epoch):
     """Shared fencing authority: epoch check + in-flight registration in
@@ -22,23 +22,32 @@ def _admit(sid, epoch):
     try:
         con = sqlite3.connect(db, timeout=5)
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT lease_epoch FROM nodes WHERE node_id=?",
-                          (node,)).fetchone()
-        if row is None or row[0] != epoch:
+        row = con.execute(
+            "SELECT lease_epoch, heartbeat_at FROM nodes WHERE node_id=?",
+            (node,)).fetchone()
+        # Admission requires the exact epoch AND a live lease: expiry
+        # (heartbeat >30s, hub STALL_AFTER) fences even with no takeover.
+        if row is None or row[0] != epoch or time.time() - row[1] > 30:
             con.rollback(); con.close(); return None
         con.execute("CREATE TABLE IF NOT EXISTS in_flight("
-                    "session_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL,"
-                    " admitted_at REAL NOT NULL)")
-        cur = con.execute(
-            "INSERT INTO in_flight VALUES(?,?,strftime('%s','now'))",
-            (sid, epoch))
-        rowid = cur.lastrowid
+                    "node_id TEXT, session_id TEXT NOT NULL,"
+                    " lease_epoch INTEGER NOT NULL, admitted_at REAL NOT NULL)")
+        cols = [r[1] for r in con.execute("PRAGMA table_info(in_flight)")]
+        if "node_id" not in cols:
+            con.execute("ALTER TABLE in_flight ADD COLUMN node_id TEXT")
+        if "op_id" not in cols:
+            con.execute("ALTER TABLE in_flight ADD COLUMN op_id TEXT")
+        op_id = uuid.uuid4().hex
+        con.execute(
+            "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
+            "admitted_at,op_id) VALUES(?,?,?,strftime('%s','now'),?)",
+            (node, sid, epoch, op_id))
         con.commit()
     except Exception:
         return None
     def cleanup():
         try:
-            con.execute("DELETE FROM in_flight WHERE rowid=?", (rowid,))
+            con.execute("DELETE FROM in_flight WHERE op_id=?", (op_id,))
             con.commit(); con.close()
         except Exception:
             pass
@@ -55,10 +64,12 @@ def main():
         print("bad epoch", file=sys.stderr); return 9
     if action not in ("start", "send", "status", "stop", "resume"):
         print("bad action", file=sys.stderr); return 2
+    mgr = os.environ.get("ORBITAL_ACP_SESSION")
+    if not mgr:  # validate config BEFORE admission strands a marker
+        print("ORBITAL_ACP_SESSION not configured", file=sys.stderr); return 2
     cleanup = _admit(sid, epoch)
     if cleanup is None:
-        print("fenced: stale lease_epoch", file=sys.stderr); return 9
-    mgr = os.environ["ORBITAL_ACP_SESSION"]
+        print("fenced: stale lease_epoch or lease expired", file=sys.stderr); return 9
     env = dict(os.environ)
     if os.environ.get("ORBITAL_ACP_REGISTRY"):
         env["ACP_AGENTS_JSON"] = os.environ["ORBITAL_ACP_REGISTRY"]

@@ -18,12 +18,32 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   stalled node fail closed (503), adapter untouched. A late heartbeat
   cannot revive a stalled node under the same epoch (409): re-lease
   is the only way back and increments the epoch.
-- **Adapter wait**: adapter calls run outside the hub lock (they may
-  wait up to 300s); heartbeat/lease stay responsive, and fencing is
-  re-validated after the call — a takeover during the wait fences the
-  result (409, audited, no session state persisted).
-- **Audit**: every lease/heartbeat-fence/command accept+reject appends
-  an audit row (actor, action, node, session, epoch, ok, detail).
+- **Admission/drain**: a command is admitted only under the exact
+  current epoch with a live lease, and admission registers it
+  in-flight atomically with that check. Takeover/re-lease is refused
+  (409 draining, audited) while any command admitted under the old
+  epoch is still in flight — a new epoch is never issued between the
+  epoch check and the executor effect; the caller retries after
+  drain. Age is not proof of drain: a stale in-flight row blocks
+  takeover fail-closed until removed by commit/cleanup or manually
+  cleared after confirmed executor termination. Drain/admission/
+  commit run in BEGIN IMMEDIATE, atomic across Hub instances sharing
+  the store; same-session admission is shared too (busy = honest
+  409, incl. stop). Adapter calls run outside the hub lock (up to 300s);
+  heartbeat stays responsive.
+- **Commit eligibility**: after the adapter wait, epoch must still
+  match AND the lease must not have expired (heartbeat age) during
+  the call — expiry alone, with no takeover, discards the result
+  (503, audited, no session state persisted). Adapter admission
+  (pi_adapter) likewise requires exact epoch + live lease.
+- **Stop honesty**: stop is close-after-completion, not an
+  interrupt. Stop on a busy session fails fast (409, audited,
+  "not interrupt; retry after in-flight op"); it never silently
+  queues behind a send.
+- **Audit**: every lease/heartbeat-fence/command accept+reject —
+  including validation rejections (bad action/node/session/text,
+  unknown node) — appends an audit row (actor, action, node,
+  session, epoch, ok, detail) with sanitized metadata only.
   No secrets, no prompt bodies in audit detail.
 - **Adapter honesty**: hub never shells out itself; node adapters
   (Pi via ACP session manager over SSH — proven route; HTTP bridge

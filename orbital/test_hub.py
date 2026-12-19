@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import os, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from hub import Hub, HubError, STALL_AFTER
+from hub import Hub, HubError, AdapterUnknown, STALL_AFTER
 
 class Clock:
     def __init__(self): self.t = 1000.0
@@ -96,7 +96,9 @@ class HubTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)  # not rolled back by the raise
         self.assertEqual(rows[0]["detail"], "fenced")
 
-    def test_adapter_wait_does_not_block_lease_and_result_fenced(self):
+    def test_takeover_drains_in_flight_before_new_epoch(self):
+        # Dummy-executor invariant (Dot P1): a new epoch is never issued
+        # while a command admitted under the old epoch is in flight.
         entered, release = threading.Event(), threading.Event()
         def slow(action, node, sid, text, epoch=None):
             entered.set(); release.wait(10); return {"echo": action}
@@ -112,24 +114,24 @@ class HubTest(unittest.TestCase):
         t = threading.Thread(target=run); t.start()
         try:
             self.assertTrue(entered.wait(5))
-            # Takeover must complete BEFORE the adapter is released:
-            # run it in a thread so a lock regression fails, not hangs.
-            took = {}
-            lt = threading.Thread(
-                target=lambda: took.update(
-                    hub.lease("pi-laptop", "holder-b")))
-            lt.start(); lt.join(5)
-            self.assertFalse(lt.is_alive(), "lease blocked by adapter wait")
-            self.assertEqual(took.get("lease_epoch"), 2)
+            with self.assertRaises(HubError) as e:
+                hub.lease("pi-laptop", "holder-b")  # takeover mid-effect
+            self.assertEqual(e.exception.code, 409)
+            self.assertIn("draining", e.exception.msg)
+            self.assertEqual(hub.node_state("pi-laptop")["lease_epoch"], 1)
         finally:
             release.set()
         t.join(5)
         self.assertFalse(t.is_alive())
-        self.assertEqual(outcome.get("code"), 409)  # fenced after adapter
-        rows = [a for a in hub.audit_tail() if a["action"] == "send"]
-        self.assertEqual(len(rows), 1); self.assertFalse(rows[0]["ok"])
+        self.assertIn("r", outcome)  # admitted command commits under epoch 1
+        # After drain, takeover succeeds and fences the old holder.
+        self.assertEqual(hub.lease("pi-laptop", "holder-b")["lease_epoch"], 2)
+        rows = [a for a in hub.audit_tail()
+                if a["action"] == "lease" and not a["ok"]]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("draining", rows[0]["detail"])
 
-    def test_adapter_exception_after_takeover_is_fenced_not_502(self):
+    def test_adapter_exception_during_drain_is_502_not_faked(self):
         entered, release = threading.Event(), threading.Event()
         def slow_fail(action, node, sid, text, epoch=None):
             entered.set(); release.wait(10); raise RuntimeError("timeout")
@@ -145,13 +147,16 @@ class HubTest(unittest.TestCase):
         t = threading.Thread(target=run); t.start()
         try:
             self.assertTrue(entered.wait(5))
-            self.assertEqual(hub.lease("pi-laptop", "holder-b")["lease_epoch"], 2)
+            with self.assertRaises(HubError) as e:
+                hub.lease("pi-laptop", "holder-b")
+            self.assertEqual(e.exception.code, 409)  # draining
         finally:
             release.set()
         t.join(5)
-        self.assertEqual(outcome.get("code"), 409)
+        self.assertEqual(outcome.get("code"), 502)  # honest adapter error
+        self.assertEqual(hub.lease("pi-laptop", "holder-b")["lease_epoch"], 2)
 
-    def test_same_session_commands_serialized_in_order(self):
+    def test_stop_busy_honest_409_then_close_after_completion(self):
         entered, release = threading.Event(), threading.Event()
         def adapter(action, node, sid, text, epoch=None):
             if action == "send":
@@ -165,19 +170,49 @@ class HubTest(unittest.TestCase):
         send_t.start()
         try:
             self.assertTrue(entered.wait(5))
-            stop_done = threading.Event()
-            stop_t = threading.Thread(target=lambda: (
-                hub.command("h", "stop", "pi-laptop", 1, "s1"),
-                stop_done.set()))
-            stop_t.start()
-            # stop must wait for the in-flight send on the same session
-            self.assertFalse(stop_done.wait(0.5))
+            # Stop is close-after-completion, not interrupt: fail fast.
+            with self.assertRaises(HubError) as e:
+                hub.command("h", "stop", "pi-laptop", 1, "s1")
+            self.assertEqual(e.exception.code, 409)
+            self.assertIn("not interrupt", e.exception.msg)
         finally:
             release.set()
-        send_t.join(5); stop_t.join(5)
+        send_t.join(5)
+        hub.command("h", "stop", "pi-laptop", 1, "s1")
         row = hub.db.execute(
             "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
-        self.assertEqual(row[0], "closed")  # not overwritten back to idle
+        self.assertEqual(row[0], "closed")
+
+    def test_lease_expiry_during_adapter_wait_discards_result(self):
+        # Fake clock, no takeover/epoch change: expiry alone fences commit.
+        def slow(action, node, sid, text, epoch=None):
+            self.clock.t += STALL_AFTER + 1  # lease expires mid-wait
+            return {"echo": action}
+        hub = Hub(os.path.join(self.dir, "expiry.db"), slow, now=self.clock)
+        hub.lease("pi-laptop", "h")
+        with self.assertRaises(HubError) as e:
+            hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+        self.assertEqual(e.exception.code, 503)
+        row = hub.db.execute(
+            "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
+        self.assertIsNone(row)  # result not persisted as success
+        rows = [a for a in hub.audit_tail() if a["action"] == "send"]
+        self.assertEqual(len(rows), 1); self.assertFalse(rows[0]["ok"])
+        self.assertIn("expired", rows[0]["detail"])
+        # In-flight drained despite rejection: re-lease can proceed.
+        self.assertEqual(hub.lease("pi-laptop", "h")["lease_epoch"], 2)
+
+    def test_validation_rejections_audited_without_prompt(self):
+        self.hub.lease("pi-laptop", "h")
+        for args in [("h", "exec", "pi-laptop", 1),
+                     ("h", "send", "pi-laptop", 1, "s1", None),
+                     ("h", "send", "ghost-node", 1, "s1", "secret-prompt"),
+                     ("h", "send", "../etc", 1, "s1", "secret-prompt")]:
+            with self.assertRaises(HubError):
+                self.hub.command(*args)
+        rows = [a for a in self.hub.audit_tail() if not a["ok"]]
+        self.assertEqual(len(rows), 4)  # every rejection audited
+        self.assertTrue(all("secret" not in a["detail"] for a in rows))
 
     def test_pi_adapter_executor_side_fence(self):
         import subprocess
@@ -196,6 +231,87 @@ class HubTest(unittest.TestCase):
             [sys.executable, script, "stop", "s1"],
             capture_output=True, text=True, env=env)
         self.assertEqual(missing.returncode, 9)  # epoch is mandatory
+
+    def test_cross_instance_drain_and_stop_busy(self):
+        entered, release = threading.Event(), threading.Event()
+        def slow(action, node, sid, text, epoch=None):
+            entered.set(); release.wait(10); return {"echo": action}
+        db = os.path.join(self.dir, "shared.db")
+        hub1 = Hub(db, slow, now=self.clock)
+        hub2 = Hub(db, FakeAdapter(), now=self.clock)
+        hub1.lease("pi-laptop", "holder-a")
+        t = threading.Thread(target=lambda: hub1.command(
+            "holder-a", "send", "pi-laptop", 1, "s1", "hi"))
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            with self.assertRaises(HubError) as e:  # takeover other instance
+                hub2.lease("pi-laptop", "holder-b")
+            self.assertEqual(e.exception.code, 409)
+            with self.assertRaises(HubError) as e:  # stop other instance
+                hub2.command("holder-a", "stop", "pi-laptop", 1, "s1")
+            self.assertEqual(e.exception.code, 409)
+            self.assertIn("not interrupt", e.exception.msg)
+        finally:
+            release.set()
+        t.join(5)
+        self.assertEqual(hub2.lease("pi-laptop", "holder-b")["lease_epoch"], 2)
+
+    def test_old_schema_in_flight_named_columns(self):
+        import sqlite3
+        db = os.path.join(self.dir, "old.db")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE in_flight(session_id TEXT NOT NULL,"
+                    " lease_epoch INTEGER NOT NULL, admitted_at REAL NOT NULL)")
+        con.commit(); con.close()
+        hub = Hub(db, self.adapter, now=self.clock)  # migrates node_id
+        hub.lease("pi-laptop", "h")
+        hub.command("h", "start", "pi-laptop", 1, "s1")
+        # stale row (age is not drain) blocks takeover fail-closed
+        with hub.db:
+            hub.db.execute(
+                "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
+                "admitted_at) VALUES(?,?,?,?)",
+                ("pi-laptop", "sx", 1, self.clock.t - 99999))
+        with self.assertRaises(HubError) as e:
+            hub.lease("pi-laptop", "other")
+        self.assertEqual(e.exception.code, 409)
+
+    def test_malformed_types_audited_not_typeerror(self):
+        self.hub.lease("pi-laptop", "h")
+        for args in [("h", ["send"], "pi-laptop", 1),
+                     ("h", "send", 42, 1, "s1", "x"),
+                     ("h", "send", "pi-laptop", 1, 42, "x")]:
+            with self.assertRaises(HubError):
+                self.hub.command(*args)
+        rows = [a for a in self.hub.audit_tail() if not a["ok"]]
+        self.assertEqual(len(rows), 3)
+
+
+    def test_adapter_unknown_retains_drain_marker(self):
+        def timeout_adapter(action, node, sid, text, epoch=None):
+            raise AdapterUnknown("timeout")
+        hub = Hub(os.path.join(self.dir, "unk.db"), timeout_adapter,
+                  now=self.clock)
+        hub.lease("pi-laptop", "holder-a")
+        with self.assertRaises(HubError) as e:
+            hub.command("holder-a", "send", "pi-laptop", 1, "s1", "hi")
+        self.assertEqual(e.exception.code, 502)
+        with self.assertRaises(HubError) as e:  # not drained: unknown
+            hub.lease("pi-laptop", "holder-b")
+        self.assertEqual(e.exception.code, 409)
+
+    def test_session_node_ownership_and_epoch_type(self):
+        self.hub.lease("node-a", "h"); self.hub.lease("node-b", "h")
+        self.hub.command("h", "start", "node-a", 1, "s1")
+        with self.assertRaises(HubError) as e:
+            self.hub.command("h", "send", "node-b", 1, "s1", "x")
+        self.assertEqual(e.exception.code, 409)
+        for bad_epoch in (True, 1.0, 2**63):
+            with self.assertRaises(HubError) as e:
+                self.hub.command("h", "send", "node-a", bad_epoch, "s1", "x")
+            self.assertEqual(e.exception.code, 400)
+
 
     def test_wal_mode(self):
         mode = self.hub.db.execute("PRAGMA journal_mode").fetchone()[0]

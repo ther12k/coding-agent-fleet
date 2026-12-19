@@ -49,7 +49,7 @@ def hub():
         return _hub
     with _hub_lock:
         if _hub is None:
-            from hub import Hub
+            from hub import Hub, AdapterUnknown
             import subprocess as _sp
             def adapter(action, node, sid, text, epoch):
                 # Pi node via ACP session manager (proven ACP-over-SSH route).
@@ -60,7 +60,11 @@ def hub():
                 argv = json.loads(tmpl) + [action, sid, text or "", str(epoch)]
                 env = dict(os.environ, ORBITAL_NODE=node,
                            ORBITAL_HUB_DB=os.path.join(BASE, "hub.db"))
-                r = _sp.run(argv, capture_output=True, text=True, timeout=300, env=env)
+                try:
+                    r = _sp.run(argv, capture_output=True, text=True,
+                                timeout=300, env=env)
+                except _sp.TimeoutExpired:
+                    raise AdapterUnknown("adapter timeout")
                 if r.returncode != 0:
                     raise RuntimeError("adapter exit %d" % r.returncode)
                 return {"stdout": r.stdout.strip()[-2000:]}
@@ -660,7 +664,7 @@ class H(BaseHTTPRequestHandler):
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
-            from hub import HubError
+            from hub import Hub, AdapterUnknownError
             try:
                 self.sendb(200, json.dumps(hub().node_state(self.path.rsplit("/",1)[1])))
             except HubError as e:
@@ -727,7 +731,7 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith("/api/hub/"):
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
-            from hub import HubError
+            from hub import Hub, AdapterUnknownError
             try:
                 d = json.loads(raw)
                 h = hub()
