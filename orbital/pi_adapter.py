@@ -1,14 +1,37 @@
 #!/usr/bin/env python3
 """Pi node adapter: hub action -> ACP session manager (ACP-over-SSH route).
-Usage: pi_adapter.py <start|send|status|stop|resume> <session> [text]
+Usage: pi_adapter.py <start|send|status|stop|resume> <session> [text] [epoch]
 Env: ORBITAL_ACP_SESSION (path to acp_session.py), ORBITAL_ACP_REGISTRY,
-ORBITAL_PI_AGENT (default pi-laptop), ORBITAL_PI_CWD, ORBITAL_PI_MODEL.
+ORBITAL_PI_AGENT (default pi-laptop), ORBITAL_PI_CWD, ORBITAL_PI_MODEL,
+ORBITAL_NODE + ORBITAL_HUB_DB (executor-side fencing: epoch is checked
+against the hub store at the point of mutation; mismatch/unreadable
+fails closed before any ACP call).
 Permission deny always. No shell; argv list only."""
-import os, subprocess, sys
+import os, sqlite3, subprocess, sys
+
+def _fenced(epoch):
+    db, node = os.environ.get("ORBITAL_HUB_DB"), os.environ.get("ORBITAL_NODE")
+    if not db or not node:
+        return True
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        row = con.execute("SELECT lease_epoch FROM nodes WHERE node_id=?",
+                          (node,)).fetchone()
+        con.close()
+    except Exception:
+        return True
+    return row is None or row[0] != epoch
 
 def main():
     action, sid = sys.argv[1], sys.argv[2]
-    text = sys.argv[3] if len(sys.argv) > 3 else None
+    text = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
+    if len(sys.argv) > 4:
+        try:
+            epoch = int(sys.argv[4])
+        except ValueError:
+            print("bad epoch", file=sys.stderr); return 9
+        if _fenced(epoch):
+            print("fenced: stale lease_epoch", file=sys.stderr); return 9
     mgr = os.environ["ORBITAL_ACP_SESSION"]
     env = dict(os.environ)
     if os.environ.get("ORBITAL_ACP_REGISTRY"):

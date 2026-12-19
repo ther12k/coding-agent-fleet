@@ -30,6 +30,7 @@ class Hub:
         self.adapter = adapter
         self.now = now
         self.lock = threading.Lock()
+        self._session_locks = {}  # sid -> [lock, refcount]
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.lock, self.db:
@@ -100,7 +101,8 @@ class Hub:
                     self._audit(holder, "heartbeat", node_id, None, epoch,
                                 False, "fenced")
                 raise HubError(409, "fenced: stale lease_epoch")
-            if self.now() - row["heartbeat_at"] > STALL_AFTER:
+            t = self.now()  # one sample: validate and persist the same t
+            if t - row["heartbeat_at"] > STALL_AFTER:
                 # A late heartbeat must not revive a STALLED node under the
                 # same epoch: the holder must re-lease (epoch increments),
                 # so commands queued against the old epoch stay fenced.
@@ -111,7 +113,7 @@ class Hub:
             with self.db:
                 self.db.execute(
                     "UPDATE nodes SET heartbeat_at=? WHERE node_id=?",
-                    (self.now(), node_id))
+                    (t, node_id))
             return {"node_id": node_id, "lease_epoch": epoch, "state": "live"}
 
     def node_state(self, node_id):
@@ -125,6 +127,21 @@ class Hub:
                     "heartbeat_age_s": round(age, 3),
                     "state": "STALLED" if age > STALL_AFTER else "live"}
 
+    def _session_lock(self, sid):
+        with self.lock:
+            ent = self._session_locks.get(sid)
+            if ent is None:
+                ent = self._session_locks[sid] = [threading.Lock(), 0]
+            ent[1] += 1
+            return ent[0]
+
+    def _session_unlock(self, sid):
+        with self.lock:
+            ent = self._session_locks[sid]
+            ent[1] -= 1
+            if ent[1] == 0:
+                del self._session_locks[sid]
+
     def command(self, actor, action, node_id, epoch, session_id=None, text=None):
         if action not in ACTIONS:
             raise HubError(400, "bad action")
@@ -133,6 +150,18 @@ class Hub:
         if action == "send" and not (text and isinstance(text, str)):
             raise HubError(400, "send requires text")
         sid = session_id or ("s-" + uuid.uuid4().hex[:16])
+        # Serialize dispatch-through-commit per session (not the global
+        # lock): same-session commands cannot persist state out of order,
+        # while other sessions and heartbeat/lease stay responsive.
+        slock = self._session_lock(sid)
+        try:
+            with slock:
+                return self._command_locked(actor, action, node_id, epoch,
+                                            sid, text)
+        finally:
+            self._session_unlock(sid)
+
+    def _command_locked(self, actor, action, node_id, epoch, sid, text):
         with self.lock:
             row = self._node(node_id)
             if row is None:
@@ -140,22 +169,31 @@ class Hub:
             # Fencing + stall checks BEFORE touching the adapter.
             if row["lease_epoch"] != epoch:
                 with self.db:
-                    self._audit(actor, action, node_id, session_id, epoch,
+                    self._audit(actor, action, node_id, sid, epoch,
                                 False, "fenced: stale lease_epoch")
                 raise HubError(409, "fenced: stale lease_epoch")
             if self.now() - row["heartbeat_at"] > STALL_AFTER:
                 with self.db:
-                    self._audit(actor, action, node_id, session_id, epoch,
+                    self._audit(actor, action, node_id, sid, epoch,
                                 False, "node STALLED")
                 raise HubError(503, "node STALLED: heartbeat older than 30s")
-        # Adapter call OUTSIDE the lock: it may wait up to 300s, and
-        # heartbeat/lease/node_state must stay responsive meanwhile.
+        # Adapter call OUTSIDE the global lock: it may wait up to 300s.
+        # The epoch is passed to the adapter so the executor enforces
+        # fencing at the point of mutation, not only hub-side.
         try:
-            result = self.adapter(action, node_id, sid, text)
+            result = self.adapter(action, node_id, sid, text, epoch)
         except Exception as e:  # adapter failure: honest, audited
-            with self.lock, self.db:
-                self._audit(actor, action, node_id, sid, epoch, False,
-                            f"adapter error: {type(e).__name__}")
+            with self.lock:
+                row = self._node(node_id)
+                if row is None or row["lease_epoch"] != epoch:
+                    with self.db:
+                        self._audit(actor, action, node_id, sid, epoch, False,
+                                    "fenced during adapter call")
+                    raise HubError(409,
+                                   "fenced: lease changed during adapter call")
+                with self.db:
+                    self._audit(actor, action, node_id, sid, epoch, False,
+                                f"adapter error: {type(e).__name__}")
             raise HubError(502, f"adapter error: {type(e).__name__}")
         with self.lock:
             # Re-validate fencing after the adapter wait: a takeover or

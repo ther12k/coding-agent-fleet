@@ -51,14 +51,16 @@ def hub():
         if _hub is None:
             from hub import Hub
             import subprocess as _sp
-            def adapter(action, node, sid, text):
+            def adapter(action, node, sid, text, epoch):
                 # Pi node via ACP session manager (proven ACP-over-SSH route).
                 # Command template from env, argv list, no shell.
                 tmpl = _env("ORBITAL_PI_ADAPTER_CMD")
                 if not tmpl:
                     raise RuntimeError("adapter not configured")
-                argv = json.loads(tmpl) + [action, sid] + ([text] if text else [])
-                r = _sp.run(argv, capture_output=True, text=True, timeout=300)
+                argv = json.loads(tmpl) + [action, sid, text or "", str(epoch)]
+                env = dict(os.environ, ORBITAL_NODE=node,
+                           ORBITAL_HUB_DB=os.path.join(BASE, "hub.db"))
+                r = _sp.run(argv, capture_output=True, text=True, timeout=300, env=env)
                 if r.returncode != 0:
                     raise RuntimeError("adapter exit %d" % r.returncode)
                 return {"stdout": r.stdout.strip()[-2000:]}
