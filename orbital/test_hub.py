@@ -738,6 +738,36 @@ class HubTest(unittest.TestCase):
             "SELECT COUNT(*) FROM in_flight").fetchone()[0]
         self.assertEqual(n, 0)
 
+
+    def test_foreign_in_progress_reconcile_needs_confirm(self):
+        # Age is not a fence: foreign terminal in_progress needs the
+        # operator's confirm_terminated attestation.
+        import time as _t
+        hub = Hub(os.path.join(self.dir, "foreign.db"), self.adapter,
+                  now=self.clock)
+        hub.lease("pi-laptop", "h")
+        op = "f"*32
+        with hub.db:
+            hub.db.execute(
+                "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
+                "admitted_at,op_id,owner_id,active_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                ("pi-laptop", "s1", 1, _t.time()-400, op, "other-hub",
+                 _t.time()-400))
+            hub.db.execute(
+                "INSERT INTO reconciliations VALUES(?,?,?,?,?,?,?)",
+                (op, "pi-laptop", "s1", 1, "send", "in_progress",
+                 self.clock.t))
+        with self.assertRaises(HubError) as e:
+            hub.reconcile("h", op, "discarded")
+        self.assertEqual(e.exception.code, 409)
+        self.assertIn("confirm_terminated", e.exception.msg)
+        hub.reconcile("h", op, "discarded", confirm_terminated=True)
+        self.assertEqual(hub.reconciliations(), [])
+        rows = [a for a in hub.audit_tail()
+                if "confirm_terminated" in a["detail"]]
+        self.assertEqual(len(rows), 1)
+
     def test_orbital_hub_imports_resolve(self):
         # orbital.py hub endpoints catch HubError; the import line
         # must name symbols hub actually exports.

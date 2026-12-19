@@ -96,6 +96,36 @@ def _admit(sid, epoch, action):
             pass
     return cleanup
 
+def _revalidate(sid, epoch, action):
+    # Re-check fencing at the submission boundary: epoch still
+    # current+live, admission row still present and claimed by us,
+    # disposition still in_progress. A takeover/reconcile that landed
+    # while this adapter was paused fences submission here.
+    db, node = os.environ.get("ORBITAL_HUB_DB"), os.environ.get("ORBITAL_NODE")
+    shared = os.environ.get("ORBITAL_OP_ID", "")
+    if not db or not node or not re.fullmatch(r"[0-9a-f]{32}", shared):
+        return False
+    try:
+        con = sqlite3.connect(db, timeout=5)
+        row = con.execute(
+            "SELECT lease_epoch, heartbeat_at FROM nodes WHERE node_id=?",
+            (node,)).fetchone()
+        adm = con.execute(
+            "SELECT node_id, session_id, lease_epoch, claimed_at"
+            " FROM in_flight WHERE op_id=?", (shared,)).fetchone()
+        recon = con.execute(
+            "SELECT action, disposition FROM reconciliations"
+            " WHERE op_id=?", (shared,)).fetchone()
+        con.close()
+    except Exception:
+        return False
+    return row is not None and row[0] == epoch \
+        and time.time() - row[1] <= 30 \
+        and adm is not None and adm[0] == node and adm[1] == sid \
+        and adm[2] == epoch and adm[3] is not None \
+        and recon is not None and recon[0] == action \
+        and recon[1] == "in_progress"
+
 def main():
     action, sid = sys.argv[1], sys.argv[2]
     text = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
@@ -139,6 +169,9 @@ def main():
     else:
         print("bad action", file=sys.stderr)
         _disposition("rejected"); return 2
+    if not _revalidate(sid, epoch, action):
+        print("fenced at submission boundary", file=sys.stderr)
+        _disposition("rejected"); return 9
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=330,
                            env=env)

@@ -375,16 +375,16 @@ class Hub:
                  if action == "stop" else
                  "session busy: in-flight op on another hub instance")
         op_id = uuid.uuid4().hex
-        # Register active BEFORE the admission commit becomes visible
-        # (caller holds the lock through commit): no gap where the
-        # row exists but reconcile thinks the op is terminal. Owner +
-        # active_at (real time) let other Hub instances distinguish a
-        # live op from a terminal-but-unrelabeled one.
-        self._active_ops.add(op_id)
+        # Owner + active_at (real time; admitted_at also real time so
+        # age guards never mix injected clock with wall clock) let
+        # other Hub instances distinguish a live op from a
+        # terminal-but-unrelabeled one. Caller registers the op in
+        # _active_ops after _admit returns, before commit, under the
+        # same lock: no visibility gap, no leak if admission fails.
         self.db.execute(
             "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
             "admitted_at,op_id,owner_id,active_at) VALUES(?,?,?,?,?,?,?)",
-            (node_id, sid, epoch, self.now(), op_id, self.instance_id,
+            (node_id, sid, epoch, time.time(), op_id, self.instance_id,
              time.time()))
         # Durable operation identity from admission, in the SAME txn:
         # if the post-adapter ledger commit fails (begin/write/commit),
@@ -407,7 +407,8 @@ class Hub:
             return [dict(r) for r in self.db.execute(
                 "SELECT * FROM reconciliations ORDER BY created_at")]
 
-    def reconcile(self, actor, op_id, resolution):
+    def reconcile(self, actor, op_id, resolution,
+                  confirm_terminated=False):
         """Resolve a retained op after confirming the remote outcome.
         'applied': downstream effect confirmed, persist session state.
         'discarded': confirmed no effect / superseded, drop it.
@@ -453,6 +454,20 @@ class Hub:
                         raise HubError(
                             409, "operation still in progress: "
                             "no terminal disposition to reconcile")
+                    if flight is not None and \
+                            flight[0] != self.instance_id and \
+                            not confirm_terminated:
+                        # Age/heartbeat are not a fence: a paused
+                        # foreign adapter could resume and submit.
+                        # Foreign/legacy in_progress recovery needs
+                        # the operator's positive attestation that
+                        # the old adapter can no longer submit
+                        # (executor terminated), audited below.
+                        self.db.rollback()
+                        raise HubError(
+                            409, "foreign in-progress op: reconcile "
+                            "requires confirm_terminated (old adapter "
+                            "can no longer submit)")
                 if resolution == "applied":
                     state = {"start": "idle", "send": "idle",
                              "status": None, "stop": "closed",
@@ -472,7 +487,9 @@ class Hub:
                     "DELETE FROM reconciliations WHERE op_id=?", (op_id,))
                 self._audit(actor, row["action"], row["node_id"],
                             row["session_id"], row["lease_epoch"], True,
-                            f"reconciled {resolution} op {op_id}")
+                            f"reconciled {resolution} op {op_id}"
+                            + (" confirm_terminated"
+                               if confirm_terminated else ""))
                 self.db.commit()
                 return {"op_id": op_id, "resolution": resolution}
             except Exception:
@@ -504,6 +521,7 @@ class Hub:
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 flight_id = self._admit(actor, action, node_id, epoch, sid)
+                self._active_ops.add(flight_id)
                 self.db.commit()
             except Exception:
                 self.db.rollback()
