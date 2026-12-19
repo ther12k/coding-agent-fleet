@@ -62,6 +62,9 @@ def pi_adapter(action, node, sid, text, epoch, op_id=None, base=None):
                ORBITAL_HUB_DB=os.path.join(base or BASE, "hub.db"))
     if op_id:
         env["ORBITAL_OP_ID"] = op_id
+    else:
+        # Never leak a stale inherited identity into the adapter.
+        env.pop("ORBITAL_OP_ID", None)
     try:
         r = subprocess.run(argv, capture_output=True, text=True,
                            timeout=300, env=env)
@@ -684,7 +687,7 @@ class H(BaseHTTPRequestHandler):
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
-            from hub import Hub, AdapterUnknown, AdapterRejectedError
+            from hub import HubError
             try:
                 self.sendb(200, json.dumps(hub().node_state(self.path.rsplit("/",1)[1])))
             except HubError as e:
@@ -751,7 +754,7 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith("/api/hub/"):
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
-            from hub import Hub, AdapterUnknown, AdapterRejectedError
+            from hub import HubError
             try:
                 d = json.loads(raw)
                 h = hub()

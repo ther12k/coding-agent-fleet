@@ -10,7 +10,7 @@ class Clock:
 
 class FakeAdapter:
     def __init__(self): self.calls = []; self.fail = False
-    def __call__(self, action, node, sid, text, epoch=None):
+    def __call__(self, action, node, sid, text, epoch=None, op_id=None):
         self.calls.append((action, node, sid, text))
         if self.fail: raise RuntimeError("boom")
         return {"echo": action, "text": text}
@@ -101,7 +101,7 @@ class HubTest(unittest.TestCase):
         # Dummy-executor invariant (Dot P1): a new epoch is never issued
         # while a command admitted under the old epoch is in flight.
         entered, release = threading.Event(), threading.Event()
-        def slow(action, node, sid, text, epoch=None):
+        def slow(action, node, sid, text, epoch=None, op_id=None):
             entered.set(); release.wait(10); return {"echo": action}
         hub = Hub(os.path.join(self.dir, "slow.db"), slow, now=self.clock)
         hub.lease("pi-laptop", "holder-a")
@@ -134,7 +134,7 @@ class HubTest(unittest.TestCase):
 
     def test_adapter_exception_during_drain_is_502_not_faked(self):
         entered, release = threading.Event(), threading.Event()
-        def slow_fail(action, node, sid, text, epoch=None):
+        def slow_fail(action, node, sid, text, epoch=None, op_id=None):
             entered.set(); release.wait(10); raise RuntimeError("timeout")
         hub = Hub(os.path.join(self.dir, "slowfail.db"), slow_fail,
                   now=self.clock)
@@ -167,7 +167,7 @@ class HubTest(unittest.TestCase):
 
     def test_stop_busy_honest_409_then_close_after_completion(self):
         entered, release = threading.Event(), threading.Event()
-        def adapter(action, node, sid, text, epoch=None):
+        def adapter(action, node, sid, text, epoch=None, op_id=None):
             if action == "send":
                 entered.set(); release.wait(10)
             return {"echo": action}
@@ -194,7 +194,7 @@ class HubTest(unittest.TestCase):
 
     def test_lease_expiry_during_adapter_wait_discards_result(self):
         # Fake clock, no takeover/epoch change: expiry alone fences commit.
-        def slow(action, node, sid, text, epoch=None):
+        def slow(action, node, sid, text, epoch=None, op_id=None):
             self.clock.t += STALL_AFTER + 1  # lease expires mid-wait
             return {"echo": action}
         hub = Hub(os.path.join(self.dir, "expiry.db"), slow, now=self.clock)
@@ -239,6 +239,7 @@ class HubTest(unittest.TestCase):
         self.hub.lease("pi-laptop", "h")  # epoch 1 in hub.db
         env = dict(os.environ, ORBITAL_NODE="pi-laptop",
                    ORBITAL_HUB_DB=os.path.join(self.dir, "hub.db"),
+                   ORBITAL_OP_ID="a"*32,
                    ORBITAL_ACP_SESSION="/nonexistent/acp_session.py")
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "pi_adapter.py")
@@ -254,7 +255,7 @@ class HubTest(unittest.TestCase):
 
     def test_cross_instance_drain_and_stop_busy(self):
         entered, release = threading.Event(), threading.Event()
-        def slow(action, node, sid, text, epoch=None):
+        def slow(action, node, sid, text, epoch=None, op_id=None):
             entered.set(); release.wait(10); return {"echo": action}
         db = os.path.join(self.dir, "shared.db")
         hub1 = Hub(db, slow, now=self.clock)
@@ -309,7 +310,7 @@ class HubTest(unittest.TestCase):
 
 
     def test_adapter_unknown_retains_drain_marker(self):
-        def timeout_adapter(action, node, sid, text, epoch=None):
+        def timeout_adapter(action, node, sid, text, epoch=None, op_id=None):
             raise AdapterUnknown("timeout")
         hub = Hub(os.path.join(self.dir, "unk.db"), timeout_adapter,
                   now=self.clock)
@@ -334,7 +335,7 @@ class HubTest(unittest.TestCase):
 
 
     def test_adapter_rejected_before_effect_releases_drain(self):
-        def rejecting(action, node, sid, text, epoch=None):
+        def rejecting(action, node, sid, text, epoch=None, op_id=None):
             raise AdapterRejected("fenced")
         hub = Hub(os.path.join(self.dir, "rej.db"), rejecting,
                   now=self.clock)
@@ -361,6 +362,7 @@ class HubTest(unittest.TestCase):
             f.write("import os,sys; sys.exit(int(os.environ['FAKE_RC']))\n")
         env = dict(os.environ, ORBITAL_NODE="pi-laptop",
                    ORBITAL_HUB_DB=os.path.join(self.dir, "hub.db"),
+                   ORBITAL_OP_ID="b"*32,
                    ORBITAL_ACP_SESSION=fake, FAKE_RC="3")
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "pi_adapter.py")
@@ -486,6 +488,156 @@ class HubTest(unittest.TestCase):
         self.assertEqual(row[0], "idle")
         self.assertEqual(hub.reconciliations(), [])
         self.assertEqual(hub.lease("pi-laptop", "other")["lease_epoch"], 2)
+
+    def test_five_arg_adapter_rejected_and_pi_adapter_needs_op_id(self):
+        # Terra P2-1: a 5-arg adapter could register a second drain
+        # row under its own identity. Hub rejects it at init, and
+        # pi_adapter.py without ORBITAL_OP_ID fails closed pre-effect.
+        def five(action, node, sid, text, epoch=None):
+            return {"echo": action}
+        with self.assertRaises(ValueError):
+            Hub(os.path.join(self.dir, "five.db"), five, now=self.clock)
+        import subprocess, time as _t
+        self.hub.lease("pi-laptop", "h")
+        with self.hub.db:
+            self.hub.db.execute("UPDATE nodes SET heartbeat_at=?",
+                                (_t.time(),))
+        fake = os.path.join(self.dir, "fake_mgr2.py")
+        with open(fake, "w") as f:
+            f.write("import sys; sys.exit(0)\n")
+        env = dict(os.environ, ORBITAL_NODE="pi-laptop",
+                   ORBITAL_HUB_DB=os.path.join(self.dir, "hub.db"),
+                   ORBITAL_ACP_SESSION=fake)
+        env.pop("ORBITAL_OP_ID", None)
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "pi_adapter.py")
+        r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 9)
+        self.assertEqual(parse_disposition(r.stderr, r.returncode),
+                         "rejected")
+        n = self.hub.db.execute(
+            "SELECT COUNT(*) FROM in_flight").fetchone()[0]
+        self.assertEqual(n, 0)  # no second drain row minted
+
+    def test_relabel_failure_in_progress_reconcilable_not_midflight(self):
+        # Terra P2-2: ledger write AND relabel write both fail after
+        # downstream success -> entry stays in_progress but terminal;
+        # reconcile must recover it. Genuinely in-flight reconcile 409.
+        hub = Hub(os.path.join(self.dir, "relabel.db"), self.adapter,
+                  now=self.clock)
+        hub.lease("pi-laptop", "h")
+        with hub.db:
+            hub.db.execute(
+                "CREATE TRIGGER fail_sessions BEFORE INSERT ON sessions"
+                " BEGIN SELECT RAISE(ABORT,'synthetic'); END")
+            hub.db.execute(
+                "CREATE TRIGGER fail_relabel BEFORE INSERT ON"
+                " reconciliations WHEN NEW.disposition="
+                "'completed_uncommitted'"
+                " BEGIN SELECT RAISE(ABORT,'synthetic'); END")
+        with self.assertRaises(HubError) as e:
+            hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+        self.assertEqual(e.exception.code, 502)
+        recon = hub.reconciliations()
+        self.assertEqual(len(recon), 1)
+        self.assertEqual(recon[0]["disposition"], "in_progress")
+        with hub.db:
+            hub.db.execute("DROP TRIGGER fail_sessions")
+            hub.db.execute("DROP TRIGGER fail_relabel")
+        hub.reconcile("h", recon[0]["op_id"], "applied")
+        self.assertEqual(hub.reconciliations(), [])
+        row = hub.db.execute(
+            "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
+        self.assertEqual(row[0], "idle")
+        # Mid-flight guard still holds.
+        entered, release = threading.Event(), threading.Event()
+        def slow(action, node, sid, text, epoch=None, op_id=None):
+            entered.set(); release.wait(10); return {"echo": action}
+        hub2 = Hub(os.path.join(self.dir, "mid.db"), slow,
+                   now=self.clock)
+        hub2.lease("pi-laptop", "h")
+        t = threading.Thread(target=lambda: hub2.command(
+            "h", "send", "pi-laptop", 1, "s1", "hi"))
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            op = hub2.reconciliations()[0]["op_id"]
+            with self.assertRaises(HubError) as e:
+                hub2.reconcile("h", op, "discarded")
+            self.assertEqual(e.exception.code, 409)
+        finally:
+            release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+
+    def test_rejection_cleanup_atomic_marker_and_entry(self):
+        # Terra P2-3: if deleting the drain marker fails, the
+        # reconciliation entry must not already be gone (one txn).
+        def rejecting(action, node, sid, text, epoch=None, op_id=None):
+            raise AdapterRejected("fenced")
+        hub = Hub(os.path.join(self.dir, "atomic.db"), rejecting,
+                  now=self.clock)
+        hub.lease("pi-laptop", "h")
+        with hub.db:
+            hub.db.execute(
+                "CREATE TRIGGER fail_marker_delete BEFORE DELETE ON"
+                " in_flight BEGIN SELECT RAISE(ABORT,'synthetic'); END")
+        with self.assertRaises(HubError) as e:
+            hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+        self.assertEqual(e.exception.code, 502)
+        self.assertIn("cleanup failed, reconcile op", e.exception.msg)
+        recon = hub.reconciliations()
+        self.assertEqual(len(recon), 1)  # entry survived with marker
+        n = hub.db.execute(
+            "SELECT COUNT(*) FROM in_flight").fetchone()[0]
+        self.assertEqual(n, 1)
+        with hub.db:
+            hub.db.execute("DROP TRIGGER fail_marker_delete")
+        hub.reconcile("h", recon[0]["op_id"], "discarded")
+        self.assertEqual(hub.reconciliations(), [])
+        self.assertEqual(hub.lease("pi-laptop", "other")["lease_epoch"], 2)
+
+    def test_sentinel_after_child_stderr_without_newline(self):
+        # Terra P2-4: manager stderr "warning" with no newline must
+        # not glue onto the disposition sentinel.
+        self.assertEqual(parse_disposition(
+            "warning\nORBITAL_DISPOSITION=completed\n", 0), "completed")
+        import subprocess, time as _t
+        self.hub.lease("pi-laptop", "h")
+        with self.hub.db:
+            self.hub.db.execute("UPDATE nodes SET heartbeat_at=?",
+                                (_t.time(),))
+        fake = os.path.join(self.dir, "fake_mgr3.py")
+        with open(fake, "w") as f:
+            f.write("import os,sys; sys.stderr.write('warning');"
+                    " sys.exit(int(os.environ['FAKE_RC']))\n")
+        env = dict(os.environ, ORBITAL_NODE="pi-laptop",
+                   ORBITAL_HUB_DB=os.path.join(self.dir, "hub.db"),
+                   ORBITAL_OP_ID="c"*32,
+                   ORBITAL_ACP_SESSION=fake, FAKE_RC="0")
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "pi_adapter.py")
+        r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("warning\nORBITAL_DISPOSITION=completed", r.stderr)
+        self.assertEqual(parse_disposition(r.stderr, r.returncode),
+                         "completed")
+        env["FAKE_RC"] = "3"
+        r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 10)
+        self.assertEqual(parse_disposition(r.stderr, r.returncode),
+                         "unknown")
+
+    def test_orbital_hub_imports_resolve(self):
+        # orbital.py hub endpoints catch HubError; the import line
+        # must name symbols hub actually exports.
+        src = open(os.path.join(os.path.dirname(
+            os.path.abspath(__file__)), "orbital.py")).read()
+        self.assertNotIn("AdapterRejectedError", src)
+        self.assertIn("from hub import HubError", src)
 
     def test_wal_mode(self):
         mode = self.hub.db.execute("PRAGMA journal_mode").fetchone()[0]

@@ -46,6 +46,8 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   codes. pi_adapter emits an explicit disposition sentinel after
   forwarding child output (`rejected|completed|unknown`); the wrapper
   trusts only that sentinel (last one wins), never a raw exit code.
+  The sentinel is emitted on its own line even when forwarded child
+  stderr has no trailing newline.
   Only an explicit pre-submission rejection (fenced/bad-config, no
   effect) or confirmed remote completion releases the drain marker.
   A manager exiting 2/9 (or anything nonzero) after submission,
@@ -54,14 +56,21 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
 - **Shared operation identity**: hub admission mints the op_id and
   passes it to the adapter (`ORBITAL_OP_ID`); hub and adapter share
   ONE drain row under that identity — no second adapter-owned marker.
-  Reconcile by op_id clears the identity atomically.
+  Adapters that do not accept `op_id` are rejected at Hub init (no
+  5-arg fallback), and pi_adapter without a valid `ORBITAL_OP_ID`
+  fails closed pre-effect instead of minting its own row. Reconcile
+  by op_id clears the identity atomically; rejection cleanup deletes
+  marker + entry + audit in one transaction.
 - **Recoverable until durable**: admission durably records the op
   (`in_progress`) in the same transaction as the drain marker. After
   confirmed downstream success the marker + op entry clear only
   inside the durable ledger commit; a begin/write/commit failure
   leaves the op `completed_uncommitted` and recoverable, retry and
   takeover blocked until reconcile — work is never silently dropped
-  from the ledger and repeated.
+  from the ledger and repeated. If even the relabel write fails the
+  entry stays `in_progress` but terminal: reconcile recovers it once
+  the operator confirms the remote outcome (reconcile during a
+  genuinely in-flight adapter call still 409s).
 - **Stop honesty**: stop is close-after-completion, not an
   interrupt. Stop on a busy session fails fast (409, audited,
   "not interrupt; retry after in-flight op"); it never silently

@@ -7,7 +7,7 @@ ORBITAL_NODE + ORBITAL_HUB_DB (executor-side fencing: epoch is checked
 against the hub store at the point of mutation; mismatch/unreadable
 fails closed before any ACP call).
 Permission deny always. No shell; argv list only."""
-import os, re, sqlite3, subprocess, sys, time, uuid
+import os, re, sqlite3, subprocess, sys, time
 
 def _disposition(disp):
     """Adapter-owned terminal disposition sentinel, written to stderr
@@ -15,7 +15,11 @@ def _disposition(disp):
     exit codes (incl. 2/9 after submission) never speak for the
     adapter. Only 'rejected' (explicit pre-submission, no effect)
     clears the drain marker hub-side."""
-    print(f"ORBITAL_DISPOSITION={disp}", file=sys.stderr)
+    # Leading newline: forwarded child stderr may not end with one
+    # ("warning" + sentinel would glue into "warningORBITAL_...",
+    # which the line-anchored parser cannot see and would misread a
+    # confirmed completion as outcome-unknown).
+    print(f"\nORBITAL_DISPOSITION={disp}", file=sys.stderr)
 
 def _admit(sid, epoch):
     """Shared fencing authority: epoch check + in-flight registration in
@@ -45,14 +49,18 @@ def _admit(sid, epoch):
             con.execute("ALTER TABLE in_flight ADD COLUMN node_id TEXT")
         if "op_id" not in cols:
             con.execute("ALTER TABLE in_flight ADD COLUMN op_id TEXT")
-        # Shared operation identity: when the hub passes its flight_id
-        # (ORBITAL_OP_ID), register under that exact identity. If the
-        # hub's drain row already exists, this adapter adds NO second
-        # row and cleanup must not delete the hub's row before the hub
-        # ledger commit; reconcile by op_id clears the one identity.
+        # Shared operation identity is mandatory: the hub passes its
+        # flight_id (ORBITAL_OP_ID) and this adapter registers under
+        # that exact identity. Without it the adapter would mint a
+        # second drain row reconcile cannot clear, so fail closed
+        # (rejected, pre-effect) instead. If the hub's drain row
+        # already exists, this adapter adds NO second row and cleanup
+        # must not delete the hub's row before the hub ledger commit;
+        # reconcile by op_id clears the one identity.
         shared = os.environ.get("ORBITAL_OP_ID", "")
-        op_id = shared if re.fullmatch(r"[0-9a-f]{32}", shared) \
-            else uuid.uuid4().hex
+        if not re.fullmatch(r"[0-9a-f]{32}", shared):
+            con.rollback(); con.close(); return None
+        op_id = shared
         exists = con.execute(
             "SELECT COUNT(*) FROM in_flight WHERE op_id=?",
             (op_id,)).fetchone()[0]

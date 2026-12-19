@@ -63,7 +63,22 @@ class HubError(Exception):
 
 class Hub:
     def __init__(self, db_path, adapter, now=time.time):
+        # Shared operation identity is mandatory: an adapter that does
+        # not accept op_id could register a second drain row under its
+        # own identity (reconcile would clear only the hub row and the
+        # adapter row would block takeover forever). Reject such
+        # adapters fail-fast instead of a silent 5-arg fallback.
+        try:
+            params = inspect.signature(adapter).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "op_id" not in params and not any(
+                q.kind is inspect.Parameter.VAR_KEYWORD
+                for q in params.values()):
+            raise ValueError(
+                "adapter must accept op_id (shared operation identity)")
         self.adapter = adapter
+        self._active_ops = set()  # op_ids with adapter call in flight
         self.now = now
         self.lock = threading.Lock()
         self._session_locks = {}  # sid -> [lock, refcount]
@@ -380,10 +395,16 @@ class Hub:
                 if row is None:
                     self.db.rollback()
                     raise HubError(404, "unknown reconciliation op_id")
-                if row["disposition"] == "in_progress":
-                    # Admission identity only; the adapter call has not
-                    # reached a terminal disposition yet. Resolving now
-                    # would clear the drain marker mid-flight.
+                if row["disposition"] == "in_progress" and \
+                        op_id in self._active_ops:
+                    # Adapter call genuinely in flight on this hub:
+                    # resolving now would clear the drain marker
+                    # mid-flight. An in_progress entry that is NOT
+                    # active here is terminal-but-unrelabeled (ledger
+                    # relabel write failed after downstream success, or
+                    # the originating process died): the operator's
+                    # confirmed resolution is the recovery path, so it
+                    # must reconcile instead of 409ing forever.
                     self.db.rollback()
                     raise HubError(409, "operation still in progress: "
                                    "no terminal disposition to reconcile")
@@ -423,43 +444,60 @@ class Hub:
         # Adapter outside the lock (may wait 300s); in-flight row ends
         # the drain window when removed at commit/finally.
         retain = False
+        with self.lock:
+            self._active_ops.add(flight_id)
         try:
             try:
-                # Shared operation identity: adapters that accept op_id
-                # register under the hub's exact flight_id, so hub and
-                # adapter never leave two drain rows for one operation.
-                try:
-                    params = inspect.signature(self.adapter).parameters
-                except (TypeError, ValueError):
-                    params = {}
-                if "op_id" in params or any(
-                        p.kind is inspect.Parameter.VAR_KEYWORD
-                        for p in params.values()):
-                    result = self.adapter(action, node_id, sid, text,
-                                          epoch, op_id=flight_id)
-                else:
-                    result = self.adapter(action, node_id, sid, text,
-                                          epoch)
+                # Shared operation identity (enforced at Hub init):
+                # the adapter registers under the hub's exact
+                # flight_id, so hub and adapter never leave two drain
+                # rows for one operation.
+                result = self.adapter(action, node_id, sid, text,
+                                      epoch, op_id=flight_id)
             except AdapterRejected as e:
                 # Known rejection before any effect: marker releases.
-                with self.lock, self.db:
-                    self.db.execute(
-                        "DELETE FROM reconciliations WHERE op_id=?",
-                        (flight_id,))
-                    self._audit(actor, action, node_id, sid, epoch, False,
-                                "adapter rejected before effect")
+                # Drain marker + reconciliation entry + audit clear in
+                # ONE transaction: a crash between separate deletes
+                # would strand a marker with no entry (takeover
+                # blocked, reconcile 404). retain stays True until
+                # that transaction is durable.
+                retain = True
+                try:
+                    with self.lock, self.db:
+                        self.db.execute(
+                            "DELETE FROM in_flight WHERE op_id=?",
+                            (flight_id,))
+                        self.db.execute(
+                            "DELETE FROM reconciliations WHERE op_id=?",
+                            (flight_id,))
+                        self._audit(actor, action, node_id, sid, epoch,
+                                    False,
+                                    "adapter rejected before effect")
+                except Exception as cleanup_e:
+                    # Marker + entry both retained (atomic rollback);
+                    # operator reconciles once the store recovers.
+                    raise HubError(
+                        502, "adapter rejected before effect but "
+                        f"cleanup failed, reconcile op {flight_id}"
+                    ) from cleanup_e
+                retain = False
                 raise HubError(502, "adapter rejected before effect")
             except Exception as e:
                 # AdapterUnknown AND every generic failure after
                 # submission: remote outcome unconfirmed, NOT proof the
                 # action stopped. Retain drain + reconciliation entry.
                 retain = True
-                with self.lock, self.db:
-                    self._record_recon(flight_id, node_id, sid, epoch,
-                                       action, "unknown")
-                    self._audit(actor, action, node_id, sid, epoch, False,
-                                "adapter outcome unknown: drain retained "
-                                f"op {flight_id}")
+                try:
+                    with self.lock, self.db:
+                        self._record_recon(flight_id, node_id, sid, epoch,
+                                           action, "unknown")
+                        self._audit(actor, action, node_id, sid, epoch,
+                                    False,
+                                    "adapter outcome unknown: drain "
+                                    f"retained op {flight_id}")
+                except Exception:
+                    pass  # in_progress entry + marker retained, and
+                    # reconcile recovers terminal in_progress ops
                 raise HubError(502, "adapter outcome unknown: drain "
                                f"retained, reconcile op {flight_id}")
             # Adapter confirmed downstream success. From here the op is
@@ -556,6 +594,8 @@ class Hub:
                     ) from e
             return {"session_id": sid, "action": action, "result": result}
         finally:
+            with self.lock:
+                self._active_ops.discard(flight_id)
             if not retain:
                 with self.lock, self.db:
                     self.db.execute("DELETE FROM in_flight WHERE op_id=?",
