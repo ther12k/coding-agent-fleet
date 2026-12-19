@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ORBITAL Console — monitor-only cockpit, executor OFF. Stdlib only.
+"""ORBITAL Console — monitor cockpit + executor hub (OFF unless ORBITAL_EXECUTOR=1). Stdlib only.
 Auth: /api/status, /api/feed, /api/queue, /api/mailbox, /api/decision require operator token
 (X-Orbital-Operator header, env ORBITAL_OPERATOR_TOKEN). /hook requires
 separate Bearer ORBITAL_HOOK_TOKEN. Decisions record-only, bound to the
@@ -37,6 +37,27 @@ def _env(name):
 HOOK_TOKEN = _env("ORBITAL_HOOK_TOKEN")
 OPERATOR_TOKEN = _env("ORBITAL_OPERATOR_TOKEN")
 OPERATOR_ID = _env("ORBITAL_OPERATOR_ID") or "operator"
+EXECUTOR_ON = _env("ORBITAL_EXECUTOR") == "1"
+EXECUTOR_STATE = "ON" if EXECUTOR_ON else "OFF"
+_hub = None
+def hub():
+    global _hub
+    if _hub is None:
+        from hub import Hub
+        import subprocess as _sp
+        def adapter(action, node, sid, text):
+            # Pi node via ACP session manager (proven ACP-over-SSH route).
+            # Command template from env, argv list, no shell.
+            tmpl = _env("ORBITAL_PI_ADAPTER_CMD")
+            if not tmpl:
+                raise RuntimeError("adapter not configured")
+            argv = json.loads(tmpl) + [action, sid] + ([text] if text else [])
+            r = _sp.run(argv, capture_output=True, text=True, timeout=300)
+            if r.returncode != 0:
+                raise RuntimeError("adapter exit %d" % r.returncode)
+            return {"stdout": r.stdout.strip()[-2000:]}
+        _hub = Hub(os.path.join(BASE, "hub.db"), adapter)
+    return _hub
 
 def _authed(given, expected):
     return bool(expected) and bool(given) and hmac.compare_digest(str(given), expected)
@@ -60,7 +81,7 @@ def status():
         st = os.statvfs("/"); disk = f"{st.f_bavail * st.f_frsize // (1024**3)}G"
     except Exception:
         pass
-    out = {"service": "orbital", "mode": "monitor-only", "executor": "OFF",
+    out = {"service": "orbital", "mode": "monitor-only", "executor": EXECUTOR_STATE,
            "ts": int(time.time()), "uptime_s": int(time.time() - START),
            "load": [round(x, 2) for x in os.getloadavg()],
            "mem_available_mb": mem.get("MemAvailable"), "mem_total_mb": mem.get("MemTotal"),
@@ -623,9 +644,19 @@ class H(BaseHTTPRequestHandler):
         return _authed(self.headers.get("X-Orbital-Operator"), OPERATOR_TOKEN)
     def do_GET(self):
         if self.path == "/healthz":
-            self.sendb(200, json.dumps({"ok": True, "executor": "OFF"}))
+            self.sendb(200, json.dumps({"ok": True, "executor": EXECUTOR_STATE}))
         elif self.path == "/":
             self.sendb(200, HTML, "text/html; charset=utf-8")
+        elif self.path.startswith("/api/hub/node/"):
+            if not self._operator():
+                return self.sendb(401, '{"error":"operator auth required"}')
+            if not EXECUTOR_ON:
+                return self.sendb(503, '{"error":"executor OFF"}')
+            from hub import HubError
+            try:
+                self.sendb(200, json.dumps(hub().node_state(self.path.rsplit("/",1)[1])))
+            except HubError as e:
+                self.sendb(e.code, json.dumps({"error": e.msg}))
         elif self.path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox"):
             if not self._operator():
                 return self.sendb(401, '{"error":"operator auth required"}')
@@ -639,7 +670,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/hook":
             if not _authed((self.headers.get("Authorization") or "").removeprefix("Bearer "), HOOK_TOKEN):
                 return self.sendb(401, '{"error":"unauthorized"}')
-        elif self.path in ("/api/decision", "/api/mailbox/compose"):
+        elif self.path in ("/api/decision", "/api/mailbox/compose", "/api/hub/lease", "/api/hub/heartbeat", "/api/hub/command"):
             if not self._operator():
                 return self.sendb(401, '{"error":"operator auth required"}')
         else:
@@ -685,6 +716,25 @@ class H(BaseHTTPRequestHandler):
             EVENTS.append({"ts": int(time.time()), "event": "feed updated"})
             return self.sendb(200, '{"ok":true,"feed":true}')
 
+        if self.path.startswith("/api/hub/"):
+            if not EXECUTOR_ON:
+                return self.sendb(503, '{"error":"executor OFF"}')
+            from hub import HubError
+            try:
+                d = json.loads(raw)
+                h = hub()
+                if self.path == "/api/hub/lease":
+                    out = h.lease(d.get("node_id"), d.get("holder") or OPERATOR_ID)
+                elif self.path == "/api/hub/heartbeat":
+                    out = h.heartbeat(d.get("node_id"), d.get("holder") or OPERATOR_ID, d.get("lease_epoch"))
+                else:
+                    out = h.command(OPERATOR_ID, d.get("action"), d.get("node_id"),
+                                    d.get("lease_epoch"), d.get("session_id"), d.get("text"))
+                return self.sendb(200, json.dumps(out))
+            except HubError as e:
+                return self.sendb(e.code, json.dumps({"error": e.msg}))
+            except Exception:
+                return self.sendb(400, '{"error":"bad hub request"}')
         if self.path == "/api/mailbox/compose":
             # Proxy to the SAME mailbox backend (owns auth/audit/kill-switch);
             # ORBITAL never stores mailbox credentials or duplicates audit.
