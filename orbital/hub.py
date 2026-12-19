@@ -425,49 +425,46 @@ class Hub:
                 if row is None:
                     self.db.rollback()
                     raise HubError(404, "unknown reconciliation op_id")
+                flight = self.db.execute(
+                    "SELECT owner_id, active_at, admitted_at"
+                    " FROM in_flight WHERE op_id=?",
+                    (op_id,)).fetchone()
+                confirmed = confirm_terminated is True
                 if row["disposition"] == "in_progress":
-                    # Live-op proof: active on this hub, or owned by
-                    # another Hub instance whose liveness heartbeat
-                    # is fresh. Local absence alone is not proof the
-                    # op stopped. Terminal-but-unrelabeled (relabel
-                    # write failed, or originator died and heartbeat
-                    # went stale) must reconcile instead of 409ing
-                    # forever, once the operator confirms outcome.
-                    flight = self.db.execute(
-                        "SELECT owner_id, active_at, admitted_at"
-                        " FROM in_flight WHERE op_id=?",
-                        (op_id,)).fetchone()
-                    # Stale heartbeat alone is not a fence (paused
-                    # owner/adapter, legacy NULL-owner row): a foreign
-                    # or legacy op also stays live until admission is
-                    # older than the max adapter wait (330s).
-                    live_elsewhere = flight is not None and \
-                        flight[0] != self.instance_id and (
-                            flight[0] is None
-                            or (flight[1] is not None and
-                                time.time() - flight[1] <= STALL_AFTER)
-                            or time.time() - flight[2] <= 330) \
-                        and not (flight[0] is None
-                                 and time.time() - flight[2] > 330)
-                    if op_id in self._active_ops or live_elsewhere:
+                    # Live-op proof: active on this hub, or foreign
+                    # owner with fresh liveness heartbeat. Those block
+                    # even with attestation. Otherwise foreign/legacy
+                    # recovery needs literal confirm_terminated=True
+                    # (operator attests old adapter cannot submit);
+                    # age/legacy timestamps alone neither authorize
+                    # nor block a truthful attestation.
+                    fresh_foreign = flight is not None and \
+                        flight[0] not in (None, self.instance_id) and \
+                        flight[1] is not None and \
+                        time.time() - flight[1] <= STALL_AFTER
+                    if op_id in self._active_ops or fresh_foreign:
                         self.db.rollback()
                         raise HubError(
                             409, "operation still in progress: "
                             "no terminal disposition to reconcile")
                     if flight is not None and \
                             flight[0] != self.instance_id and \
-                            not confirm_terminated:
-                        # Age/heartbeat are not a fence: a paused
-                        # foreign adapter could resume and submit.
-                        # Foreign/legacy in_progress recovery needs
-                        # the operator's positive attestation that
-                        # the old adapter can no longer submit
-                        # (executor terminated), audited below.
+                            not confirmed:
                         self.db.rollback()
                         raise HubError(
                             409, "foreign in-progress op: reconcile "
-                            "requires confirm_terminated (old adapter "
-                            "can no longer submit)")
+                            "requires confirm_terminated=True (old "
+                            "adapter can no longer submit)")
+                if row["disposition"] == "unknown" and not confirmed:
+                    # Unknown outcome: executor child may still be
+                    # pending (outer timeout kills adapter, not
+                    # necessarily its child). Clearing the marker
+                    # needs quiescence attestation, not just an
+                    # absent observed effect.
+                    self.db.rollback()
+                    raise HubError(
+                        409, "unknown outcome: reconcile requires "
+                        "confirm_terminated=True (executor quiescent)")
                 if resolution == "applied":
                     state = {"start": "idle", "send": "idle",
                              "status": None, "stop": "closed",
@@ -489,7 +486,7 @@ class Hub:
                             row["session_id"], row["lease_epoch"], True,
                             f"reconciled {resolution} op {op_id}"
                             + (" confirm_terminated"
-                               if confirm_terminated else ""))
+                               if confirmed else ""))
                 self.db.commit()
                 return {"op_id": op_id, "resolution": resolution}
             except Exception:

@@ -162,7 +162,8 @@ class HubTest(unittest.TestCase):
         recon = hub.reconciliations()
         self.assertEqual(len(recon), 1)
         self.assertEqual(recon[0]["disposition"], "unknown")
-        hub.reconcile("holder-a", recon[0]["op_id"], "discarded")
+        hub.reconcile("holder-a", recon[0]["op_id"], "discarded",
+                      confirm_terminated=True)
         self.assertEqual(hub.lease("pi-laptop", "holder-b")["lease_epoch"], 2)
 
     def test_stop_busy_honest_409_then_close_after_completion(self):
@@ -387,13 +388,15 @@ class HubTest(unittest.TestCase):
                         " WHERE session_id='s1'").fetchone()[0]
         self.assertEqual(n, 1)  # retained: not proof action stopped
         con.close()
-        # Same admission cannot submit twice (single-use claim).
+        # Same admission cannot submit twice (single-use claim);
+        # claim-conflict loser is unknown, never rejected (it must
+        # not clear the winner's drain marker).
         env["FAKE_RC"] = "0"
         r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
                            capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 9)
+        self.assertEqual(r.returncode, 10)
         self.assertEqual(parse_disposition(r.stderr, r.returncode),
-                         "rejected")
+                         "unknown")
         with self.hub.db:
             self.hub.db.execute("DELETE FROM in_flight")
             self.hub.db.execute("DELETE FROM reconciliations")
@@ -471,7 +474,8 @@ class HubTest(unittest.TestCase):
             with self.assertRaises(HubError) as e:  # retry blocked
                 hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
             self.assertEqual(e.exception.code, 409)
-            hub.reconcile("h", recon[0]["op_id"], "discarded")
+            hub.reconcile("h", recon[0]["op_id"], "discarded",
+                          confirm_terminated=True)
             self.assertEqual(hub.reconciliations(), [])
         os.environ["FAKE_RC"] = "0"
         r = hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
@@ -762,6 +766,9 @@ class HubTest(unittest.TestCase):
             hub.reconcile("h", op, "discarded")
         self.assertEqual(e.exception.code, 409)
         self.assertIn("confirm_terminated", e.exception.msg)
+        with self.assertRaises(HubError):  # truthy string is not proof
+            hub.reconcile("h", op, "discarded",
+                          confirm_terminated="false")
         hub.reconcile("h", op, "discarded", confirm_terminated=True)
         self.assertEqual(hub.reconciliations(), [])
         rows = [a for a in hub.audit_tail()

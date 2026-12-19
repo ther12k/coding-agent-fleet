@@ -67,7 +67,7 @@ def pi_adapter(action, node, sid, text, epoch, op_id=None, base=None):
         env.pop("ORBITAL_OP_ID", None)
     try:
         r = subprocess.run(argv, capture_output=True, text=True,
-                           timeout=300, env=env)
+                           timeout=340, env=env)
     except subprocess.TimeoutExpired:
         raise AdapterUnknown("adapter timeout")
     disp = parse_disposition(r.stderr, r.returncode)

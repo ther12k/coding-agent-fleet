@@ -27,10 +27,13 @@ def _admit(sid, epoch, action):
     (same SQLite store). Either admission commits before takeover (the
     command was dispatched under the then-current epoch) or it sees the
     new epoch and is fenced before any ACP effect. Returns a cleanup
-    callable, or None when fenced/unreadable (fail closed)."""
+    (cleanup, None), or (None, disposition) when fenced/unreadable:
+    'rejected' only for known pre-effect refusal; claim conflict /
+    non-in_progress disposition is 'unknown' (a duplicate claimant
+    loser must not clear the winner's drain marker)."""
     db, node = os.environ.get("ORBITAL_HUB_DB"), os.environ.get("ORBITAL_NODE")
     if not db or not node:
-        return None
+        return None, "rejected"
     try:
         con = sqlite3.connect(db, timeout=5)
         con.execute("BEGIN IMMEDIATE")
@@ -40,7 +43,7 @@ def _admit(sid, epoch, action):
         # Admission requires the exact epoch AND a live lease: expiry
         # (heartbeat >30s, hub STALL_AFTER) fences even with no takeover.
         if row is None or row[0] != epoch or time.time() - row[1] > 30:
-            con.rollback(); con.close(); return None
+            con.rollback(); con.close(); return None, "rejected"
         con.execute("CREATE TABLE IF NOT EXISTS in_flight("
                     "node_id TEXT, session_id TEXT NOT NULL,"
                     " lease_epoch INTEGER NOT NULL, admitted_at REAL NOT NULL)")
@@ -58,14 +61,14 @@ def _admit(sid, epoch, action):
         # pre-effect instead of minting a second drain row.
         shared = os.environ.get("ORBITAL_OP_ID", "")
         if not re.fullmatch(r"[0-9a-f]{32}", shared):
-            con.rollback(); con.close(); return None
+            con.rollback(); con.close(); return None, "rejected"
         op_id = shared
         adm = con.execute(
             "SELECT node_id, session_id, lease_epoch FROM in_flight"
             " WHERE op_id=?", (op_id,)).fetchone()
         if adm is None or adm[0] != node or adm[1] != sid \
                 or adm[2] != epoch:
-            con.rollback(); con.close(); return None
+            con.rollback(); con.close(); return None, "rejected"
         # Admission is single-use and action-bound: a retained marker
         # (unknown/completed_uncommitted) must not authorize a second
         # submission of the same op.
@@ -78,15 +81,15 @@ def _admit(sid, epoch, action):
             " WHERE op_id=?", (op_id,)).fetchone()
         if recon is None or recon[0] != action \
                 or recon[1] != "in_progress":
-            con.rollback(); con.close(); return None
+            con.rollback(); con.close(); return None, "unknown"
         cur = con.execute(
             "UPDATE in_flight SET claimed_at=strftime('%s','now')"
             " WHERE op_id=? AND claimed_at IS NULL", (op_id,))
         if cur.rowcount != 1:
-            con.rollback(); con.close(); return None
+            con.rollback(); con.close(); return None, "unknown"
         con.commit()
     except Exception:
-        return None
+        return None, "unknown"
     def cleanup():
         # Admission row is hub-owned; it clears at hub ledger commit
         # or reconcile, never adapter-side.
@@ -94,7 +97,7 @@ def _admit(sid, epoch, action):
             con.close()
         except Exception:
             pass
-    return cleanup
+    return cleanup, None
 
 def _revalidate(sid, epoch, action):
     # Re-check fencing at the submission boundary: epoch still
@@ -144,10 +147,11 @@ def main():
     if not mgr:  # validate config BEFORE admission strands a marker
         print("ORBITAL_ACP_SESSION not configured", file=sys.stderr)
         _disposition("rejected"); return 2
-    cleanup = _admit(sid, epoch, action)
+    cleanup, fail_disp = _admit(sid, epoch, action)
     if cleanup is None:
         print("fenced: stale lease_epoch or lease expired", file=sys.stderr)
-        _disposition("rejected"); return 9
+        _disposition(fail_disp or "unknown")
+        return 9 if fail_disp == "rejected" else 10
     env = dict(os.environ)
     if os.environ.get("ORBITAL_ACP_REGISTRY"):
         env["ACP_AGENTS_JSON"] = os.environ["ORBITAL_ACP_REGISTRY"]
@@ -173,7 +177,7 @@ def main():
         print("fenced at submission boundary", file=sys.stderr)
         _disposition("rejected"); return 9
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=330,
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=320,
                            env=env)
     except subprocess.TimeoutExpired:
         # Outcome unknown: retain drain marker for reconciliation.
