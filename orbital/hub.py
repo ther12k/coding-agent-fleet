@@ -72,12 +72,18 @@ class Hub:
             params = inspect.signature(adapter).parameters
         except (TypeError, ValueError):
             params = {}
-        if "op_id" not in params and not any(
-                q.kind is inspect.Parameter.VAR_KEYWORD
-                for q in params.values()):
+        op_param = params.get("op_id")
+        if not ((op_param is not None and op_param.kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY))
+                or any(q.kind is inspect.Parameter.VAR_KEYWORD
+                       for q in params.values())):
+            # Positional-only op_id also fails: hub calls by keyword.
             raise ValueError(
-                "adapter must accept op_id (shared operation identity)")
+                "adapter must accept op_id= (shared operation identity)")
         self.adapter = adapter
+        self.db_path = db_path
+        self.instance_id = uuid.uuid4().hex
         self._active_ops = set()  # op_ids with adapter call in flight
         self.now = now
         self.lock = threading.Lock()
@@ -129,6 +135,12 @@ class Hub:
             if "op_id" not in cols:  # durable cleanup identity, not rowid
                 self.db.execute(
                     "ALTER TABLE in_flight ADD COLUMN op_id TEXT")
+            if "owner_id" not in cols:  # admitting Hub instance
+                self.db.execute(
+                    "ALTER TABLE in_flight ADD COLUMN owner_id TEXT")
+            if "active_at" not in cols:  # owner liveness heartbeat
+                self.db.execute(
+                    "ALTER TABLE in_flight ADD COLUMN active_at REAL")
 
     def _audit(self, actor, action, node_id, session_id, epoch, ok, detail):
         self.db.execute(
@@ -353,10 +365,17 @@ class Hub:
                  if action == "stop" else
                  "session busy: in-flight op on another hub instance")
         op_id = uuid.uuid4().hex
+        # Register active BEFORE the admission commit becomes visible
+        # (caller holds the lock through commit): no gap where the
+        # row exists but reconcile thinks the op is terminal. Owner +
+        # active_at (real time) let other Hub instances distinguish a
+        # live op from a terminal-but-unrelabeled one.
+        self._active_ops.add(op_id)
         self.db.execute(
             "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
-            "admitted_at,op_id) VALUES(?,?,?,?,?)",
-            (node_id, sid, epoch, self.now(), op_id))
+            "admitted_at,op_id,owner_id,active_at) VALUES(?,?,?,?,?,?,?)",
+            (node_id, sid, epoch, self.now(), op_id, self.instance_id,
+             time.time()))
         # Durable operation identity from admission, in the SAME txn:
         # if the post-adapter ledger commit fails (begin/write/commit),
         # the op stays recoverable under this exact op_id instead of
@@ -395,19 +414,26 @@ class Hub:
                 if row is None:
                     self.db.rollback()
                     raise HubError(404, "unknown reconciliation op_id")
-                if row["disposition"] == "in_progress" and \
-                        op_id in self._active_ops:
-                    # Adapter call genuinely in flight on this hub:
-                    # resolving now would clear the drain marker
-                    # mid-flight. An in_progress entry that is NOT
-                    # active here is terminal-but-unrelabeled (ledger
-                    # relabel write failed after downstream success, or
-                    # the originating process died): the operator's
-                    # confirmed resolution is the recovery path, so it
-                    # must reconcile instead of 409ing forever.
-                    self.db.rollback()
-                    raise HubError(409, "operation still in progress: "
-                                   "no terminal disposition to reconcile")
+                if row["disposition"] == "in_progress":
+                    # Live-op proof: active on this hub, or owned by
+                    # another Hub instance whose liveness heartbeat
+                    # is fresh. Local absence alone is not proof the
+                    # op stopped. Terminal-but-unrelabeled (relabel
+                    # write failed, or originator died and heartbeat
+                    # went stale) must reconcile instead of 409ing
+                    # forever, once the operator confirms outcome.
+                    flight = self.db.execute(
+                        "SELECT owner_id, active_at FROM in_flight"
+                        " WHERE op_id=?", (op_id,)).fetchone()
+                    live_elsewhere = flight is not None and \
+                        flight[0] not in (None, self.instance_id) and \
+                        flight[1] is not None and \
+                        time.time() - flight[1] <= STALL_AFTER
+                    if op_id in self._active_ops or live_elsewhere:
+                        self.db.rollback()
+                        raise HubError(
+                            409, "operation still in progress: "
+                            "no terminal disposition to reconcile")
                 if resolution == "applied":
                     state = {"start": "idle", "send": "idle",
                              "status": None, "stop": "closed",
@@ -433,19 +459,45 @@ class Hub:
             except Exception:
                 self.db.rollback(); raise
 
+    def _active_heartbeat(self, flight_id, stop):
+        # Own connection: refresh owner liveness while the adapter
+        # call runs, so other Hub instances see this op as live.
+        try:
+            con = sqlite3.connect(self.db_path, timeout=5)
+        except Exception:
+            return
+        try:
+            while not stop.wait(5):
+                try:
+                    con.execute(
+                        "UPDATE in_flight SET active_at=?"
+                        " WHERE op_id=? AND owner_id=?",
+                        (time.time(), flight_id, self.instance_id))
+                    con.commit()
+                except Exception:
+                    pass
+        finally:
+            con.close()
+
     def _command_locked(self, actor, action, node_id, epoch, sid, text):
+        flight_id = None
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 flight_id = self._admit(actor, action, node_id, epoch, sid)
+                self.db.commit()
             except Exception:
-                self.db.rollback(); raise
-            self.db.commit()
+                self.db.rollback()
+                if flight_id is not None:
+                    self._active_ops.discard(flight_id)
+                raise
         # Adapter outside the lock (may wait 300s); in-flight row ends
         # the drain window when removed at commit/finally.
         retain = False
-        with self.lock:
-            self._active_ops.add(flight_id)
+        hb_stop = threading.Event()
+        hb = threading.Thread(target=self._active_heartbeat,
+                              args=(flight_id, hb_stop), daemon=True)
+        hb.start()
         try:
             try:
                 # Shared operation identity (enforced at Hub init):
@@ -594,6 +646,7 @@ class Hub:
                     ) from e
             return {"session_id": sid, "action": action, "result": result}
         finally:
+            hb_stop.set()
             with self.lock:
                 self._active_ops.discard(flight_id)
             if not retain:

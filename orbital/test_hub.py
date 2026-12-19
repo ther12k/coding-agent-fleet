@@ -366,6 +366,12 @@ class HubTest(unittest.TestCase):
                    ORBITAL_ACP_SESSION=fake, FAKE_RC="3")
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "pi_adapter.py")
+        # Hub admission row must pre-exist (adapter never mints one).
+        with self.hub.db:
+            self.hub.db.execute(
+                "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
+                "admitted_at,op_id) VALUES(?,?,?,?,?)",
+                ("pi-laptop", "s1", 1, _t.time(), "b"*32))
         r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
                            capture_output=True, text=True, env=env)
         # Child exit code is NOT forwarded: adapter-owned exit 10 +
@@ -376,7 +382,7 @@ class HubTest(unittest.TestCase):
         n = con.execute("SELECT COUNT(*) FROM in_flight"
                         " WHERE session_id='s1'").fetchone()[0]
         self.assertEqual(n, 1)  # retained: not proof action stopped
-        con.execute("DELETE FROM in_flight"); con.commit(); con.close()
+        con.close()
         env["FAKE_RC"] = "0"
         r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
                            capture_output=True, text=True, env=env)
@@ -384,7 +390,7 @@ class HubTest(unittest.TestCase):
         con = sqlite3.connect(os.path.join(self.dir, "hub.db"))
         n = con.execute("SELECT COUNT(*) FROM in_flight"
                         " WHERE session_id='s1'").fetchone()[0]
-        self.assertEqual(n, 0)  # confirmed completion releases
+        self.assertEqual(n, 1)  # hub-owned row clears at hub commit
 
     def test_disposition_sentinel_not_child_exit_code(self):
         # Child-printed sentinel is not the adapter's: adapter writes
@@ -618,6 +624,11 @@ class HubTest(unittest.TestCase):
                    ORBITAL_ACP_SESSION=fake, FAKE_RC="0")
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "pi_adapter.py")
+        with self.hub.db:
+            self.hub.db.execute(
+                "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
+                "admitted_at,op_id) VALUES(?,?,?,?,?)",
+                ("pi-laptop", "s1", 1, _t.time(), "c"*32))
         r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0)
@@ -630,6 +641,62 @@ class HubTest(unittest.TestCase):
         self.assertEqual(r.returncode, 10)
         self.assertEqual(parse_disposition(r.stderr, r.returncode),
                          "unknown")
+
+
+    def test_cross_instance_reconcile_live_op_blocked(self):
+        # Sol High P2: second Hub instance must not reconcile a live
+        # in_progress op owned by the first; stale heartbeat allows.
+        entered, release = threading.Event(), threading.Event()
+        def slow(action, node, sid, text, epoch=None, op_id=None):
+            entered.set(); release.wait(10); return {"echo": action}
+        db = os.path.join(self.dir, "xinst.db")
+        hub1 = Hub(db, slow, now=self.clock)
+        hub2 = Hub(db, FakeAdapter(), now=self.clock)
+        hub1.lease("pi-laptop", "h")
+        t = threading.Thread(target=lambda: hub1.command(
+            "h", "send", "pi-laptop", 1, "s1", "hi"))
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            op = hub2.reconciliations()[0]["op_id"]
+            with self.assertRaises(HubError) as e:
+                hub2.reconcile("h", op, "discarded")
+            self.assertEqual(e.exception.code, 409)
+        finally:
+            release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+
+    def test_positional_only_op_id_adapter_rejected(self):
+        def pos(action, node, sid, text, epoch, op_id, /):
+            return {"echo": action}
+        with self.assertRaises(ValueError):
+            Hub(os.path.join(self.dir, "pos.db"), pos, now=self.clock)
+
+    def test_pi_adapter_delayed_after_reconcile_no_marker(self):
+        # Admission rows gone (reconciled): delayed adapter with a
+        # well-formed op_id must not recreate a drain marker.
+        import subprocess, time as _t
+        self.hub.lease("pi-laptop", "h")
+        with self.hub.db:
+            self.hub.db.execute("UPDATE nodes SET heartbeat_at=?",
+                                (_t.time(),))
+        fake = os.path.join(self.dir, "fake_mgr4.py")
+        with open(fake, "w") as f:
+            f.write("import sys; sys.exit(0)\n")
+        env = dict(os.environ, ORBITAL_NODE="pi-laptop",
+                   ORBITAL_HUB_DB=os.path.join(self.dir, "hub.db"),
+                   ORBITAL_OP_ID="d"*32, ORBITAL_ACP_SESSION=fake)
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "pi_adapter.py")
+        r = subprocess.run([sys.executable, script, "send", "s1", "hi", "1"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 9)
+        self.assertEqual(parse_disposition(r.stderr, r.returncode),
+                         "rejected")
+        n = self.hub.db.execute(
+            "SELECT COUNT(*) FROM in_flight").fetchone()[0]
+        self.assertEqual(n, 0)
 
     def test_orbital_hub_imports_resolve(self):
         # orbital.py hub endpoints catch HubError; the import line

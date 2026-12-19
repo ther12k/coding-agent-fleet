@@ -49,35 +49,30 @@ def _admit(sid, epoch):
             con.execute("ALTER TABLE in_flight ADD COLUMN node_id TEXT")
         if "op_id" not in cols:
             con.execute("ALTER TABLE in_flight ADD COLUMN op_id TEXT")
-        # Shared operation identity is mandatory: the hub passes its
-        # flight_id (ORBITAL_OP_ID) and this adapter registers under
-        # that exact identity. Without it the adapter would mint a
-        # second drain row reconcile cannot clear, so fail closed
-        # (rejected, pre-effect) instead. If the hub's drain row
-        # already exists, this adapter adds NO second row and cleanup
-        # must not delete the hub's row before the hub ledger commit;
-        # reconcile by op_id clears the one identity.
+        # Shared operation identity is mandatory, and a well-formed
+        # ID alone is not proof of admission: the hub's admission row
+        # must already exist matching op_id+node+session+epoch. A
+        # delayed adapter arriving after reconciliation removed the
+        # rows must not recreate a marker with no reconciliation
+        # entry. Without a valid ORBITAL_OP_ID, fail closed
+        # pre-effect instead of minting a second drain row.
         shared = os.environ.get("ORBITAL_OP_ID", "")
         if not re.fullmatch(r"[0-9a-f]{32}", shared):
             con.rollback(); con.close(); return None
         op_id = shared
-        exists = con.execute(
-            "SELECT COUNT(*) FROM in_flight WHERE op_id=?",
-            (op_id,)).fetchone()[0]
-        if not exists:
-            con.execute(
-                "INSERT INTO in_flight(node_id,session_id,lease_epoch,"
-                "admitted_at,op_id) VALUES(?,?,?,strftime('%s','now'),?)",
-                (node, sid, epoch, op_id))
+        adm = con.execute(
+            "SELECT node_id, session_id, lease_epoch FROM in_flight"
+            " WHERE op_id=?", (op_id,)).fetchone()
+        if adm is None or adm[0] != node or adm[1] != sid \
+                or adm[2] != epoch:
+            con.rollback(); con.close(); return None
         con.commit()
     except Exception:
         return None
     def cleanup():
+        # Admission row is hub-owned; it clears at hub ledger commit
+        # or reconcile, never adapter-side.
         try:
-            if not exists:  # shared hub row is hub-owned, not ours
-                con.execute("DELETE FROM in_flight WHERE op_id=?",
-                            (op_id,))
-                con.commit()
             con.close()
         except Exception:
             pass

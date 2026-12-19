@@ -58,7 +58,11 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   ONE drain row under that identity — no second adapter-owned marker.
   Adapters that do not accept `op_id` are rejected at Hub init (no
   5-arg fallback), and pi_adapter without a valid `ORBITAL_OP_ID`
-  fails closed pre-effect instead of minting its own row. Reconcile
+  fails closed pre-effect instead of minting its own row; a
+  well-formed op_id is not proof of admission — pi_adapter requires
+  the hub admission row matching op_id+node+session+epoch, so a
+  delayed adapter after reconciliation cannot recreate a marker.
+  Reconcile
   by op_id clears the identity atomically; rejection cleanup deletes
   marker + entry + audit in one transaction.
 - **Recoverable until durable**: admission durably records the op
@@ -70,7 +74,9 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   from the ledger and repeated. If even the relabel write fails the
   entry stays `in_progress` but terminal: reconcile recovers it once
   the operator confirms the remote outcome (reconcile during a
-  genuinely in-flight adapter call still 409s).
+  genuinely in-flight adapter call still 409s, including from a
+  second Hub instance: admission records owner instance + liveness
+  heartbeat, refreshed while the adapter runs).
 - **Stop honesty**: stop is close-after-completion, not an
   interrupt. Stop on a busy session fails fast (409, audited,
   "not interrupt; retry after in-flight op"); it never silently
