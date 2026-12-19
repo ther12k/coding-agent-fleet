@@ -9,29 +9,55 @@ fails closed before any ACP call).
 Permission deny always. No shell; argv list only."""
 import os, sqlite3, subprocess, sys
 
-def _fenced(epoch):
+def _admit(sid, epoch):
+    """Shared fencing authority: epoch check + in-flight registration in
+    one BEGIN IMMEDIATE transaction, serialized against lease takeover
+    (same SQLite store). Either admission commits before takeover (the
+    command was dispatched under the then-current epoch) or it sees the
+    new epoch and is fenced before any ACP effect. Returns a cleanup
+    callable, or None when fenced/unreadable (fail closed)."""
     db, node = os.environ.get("ORBITAL_HUB_DB"), os.environ.get("ORBITAL_NODE")
     if not db or not node:
-        return True
+        return None
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        con = sqlite3.connect(db, timeout=5)
+        con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT lease_epoch FROM nodes WHERE node_id=?",
                           (node,)).fetchone()
-        con.close()
+        if row is None or row[0] != epoch:
+            con.rollback(); con.close(); return None
+        con.execute("CREATE TABLE IF NOT EXISTS in_flight("
+                    "session_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL,"
+                    " admitted_at REAL NOT NULL)")
+        cur = con.execute(
+            "INSERT INTO in_flight VALUES(?,?,strftime('%s','now'))",
+            (sid, epoch))
+        rowid = cur.lastrowid
+        con.commit()
     except Exception:
-        return True
-    return row is None or row[0] != epoch
+        return None
+    def cleanup():
+        try:
+            con.execute("DELETE FROM in_flight WHERE rowid=?", (rowid,))
+            con.commit(); con.close()
+        except Exception:
+            pass
+    return cleanup
 
 def main():
     action, sid = sys.argv[1], sys.argv[2]
     text = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
-    if len(sys.argv) > 4:
-        try:
-            epoch = int(sys.argv[4])
-        except ValueError:
-            print("bad epoch", file=sys.stderr); return 9
-        if _fenced(epoch):
-            print("fenced: stale lease_epoch", file=sys.stderr); return 9
+    if len(sys.argv) <= 4:
+        print("epoch required", file=sys.stderr); return 9
+    try:
+        epoch = int(sys.argv[4])
+    except ValueError:
+        print("bad epoch", file=sys.stderr); return 9
+    if action not in ("start", "send", "status", "stop", "resume"):
+        print("bad action", file=sys.stderr); return 2
+    cleanup = _admit(sid, epoch)
+    if cleanup is None:
+        print("fenced: stale lease_epoch", file=sys.stderr); return 9
     mgr = os.environ["ORBITAL_ACP_SESSION"]
     env = dict(os.environ)
     if os.environ.get("ORBITAL_ACP_REGISTRY"):
@@ -53,7 +79,11 @@ def main():
         argv = [sys.executable, mgr, "resume", sid]
     else:
         print("bad action", file=sys.stderr); return 2
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=330, env=env)
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=330,
+                           env=env)
+    finally:
+        cleanup()
     sys.stdout.write(r.stdout[-2000:]); sys.stderr.write(r.stderr[-500:])
     return r.returncode
 

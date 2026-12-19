@@ -192,6 +192,10 @@ class HubTest(unittest.TestCase):
             capture_output=True, text=True, env=env)
         self.assertEqual(stale.returncode, 9)  # fenced before ACP call
         self.assertIn("fenced", stale.stderr)
+        missing = subprocess.run(
+            [sys.executable, script, "stop", "s1"],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(missing.returncode, 9)  # epoch is mandatory
 
     def test_wal_mode(self):
         mode = self.hub.db.execute("PRAGMA journal_mode").fetchone()[0]

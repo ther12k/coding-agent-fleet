@@ -45,6 +45,9 @@ class Hub:
               session_id TEXT PRIMARY KEY, node_id TEXT NOT NULL,
               lease_epoch INTEGER NOT NULL, state TEXT NOT NULL,
               updated_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS in_flight(
+              session_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL,
+              admitted_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS audit(
               id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
               actor TEXT NOT NULL, action TEXT NOT NULL, node_id TEXT,
