@@ -242,6 +242,12 @@ def main():
         r = subprocess.run(argv, capture_output=True, text=True, timeout=320,
                            env=env, preexec_fn=_fence_preexec,
                            pass_fds=(launch_w,))
+    except OSError:
+        # Exec itself failed (missing/not executable manager): known
+        # no-effect, manager never started.
+        hb_stop.set(); os.close(launch_r); os.close(launch_w)
+        print("manager exec failed, never started", file=sys.stderr)
+        _disposition("rejected"); return 9
     except subprocess.TimeoutExpired:
         hb_stop.set(); os.close(launch_r); os.close(launch_w)
         # Outcome unknown: retain drain marker for reconciliation.
