@@ -17,7 +17,12 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   (derived from timestamps, never a stored claim); commands to a
   stalled node fail closed (503), adapter untouched. A late heartbeat
   cannot revive a stalled node under the same epoch (409): re-lease
-  is the only way back and increments the epoch.
+  is the only way back and increments the epoch. The adapter's
+  in-call lease refresh carries the same live-lease predicate in one
+  atomic UPDATE (exact epoch AND heartbeat age <= 30s), so a refresh
+  tick delayed past expiry changes nothing instead of reviving the
+  epoch; the confirmed result then fences at commit into
+  `completed_uncommitted` (recoverable), never a normal commit.
 - **Admission/drain**: a command is admitted only under the exact
   current epoch with a live lease, and admission registers it
   in-flight atomically with that check. Takeover/re-lease is refused
@@ -77,6 +82,24 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   genuinely in-flight adapter call still 409s, including from a
   second Hub instance: admission records owner instance + liveness
   heartbeat, refreshed while the adapter runs).
+- **Recovery interface + attestation**: retained ops are listed by
+  `Hub.reconciliations()` and resolved only via
+  `Hub.reconcile(actor, op_id, resolution, confirm_terminated=False)`
+  (operator-gated at the HTTP layer; unknown op_id is 404, audited).
+  `resolution` is `applied` (downstream effect confirmed; session
+  state persisted) or `discarded` (confirmed no effect/superseded);
+  either clears drain marker + entry atomically and unblocks
+  retry/takeover. `confirm_terminated` is an operator attestation
+  and only the literal `True` counts — it asserts the old adapter /
+  executor child can no longer submit, i.e. quiescence, not merely
+  that no effect was observed. It is required to clear `unknown`
+  and terminal `in_progress` entries; `completed_uncommitted`
+  (adapter already confirmed success, only the ledger commit was
+  fenced) needs no attestation. Attestation never overrides live
+  proof: an op active on this Hub, or a foreign owner's op with a
+  fresh liveness heartbeat, 409s even with `confirm_terminated=True`.
+  Age or legacy timestamps alone neither authorize nor block a
+  truthful attestation.
 - **Stop honesty**: stop is close-after-completion, not an
   interrupt. Stop on a busy session fails fast (409, audited,
   "not interrupt; retry after in-flight op"); it never silently

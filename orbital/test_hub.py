@@ -3,6 +3,7 @@ import os, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hub import (Hub, HubError, AdapterUnknown, AdapterRejected,
                  STALL_AFTER, parse_disposition)
+import pi_adapter
 
 class Clock:
     def __init__(self): self.t = 1000.0
@@ -222,6 +223,59 @@ class HubTest(unittest.TestCase):
             "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
         self.assertEqual(row[0], "idle")  # confirmed effect persisted
         self.assertEqual(hub.lease("pi-laptop", "h")["lease_epoch"], 2)
+
+    def test_adapter_lease_refresh_never_revives_expired_epoch(self):
+        # Dummy clock: adapter refresh carries the hub live-lease
+        # predicate atomically, so a late tick after expiry changes
+        # nothing under the same epoch (no revive, like hub heartbeat).
+        self.hub.lease("pi-laptop", "h")
+        db = os.path.join(self.dir, "hub.db")
+        hb = lambda: self.hub.db.execute(
+            "SELECT heartbeat_at FROM nodes WHERE node_id='pi-laptop'"
+        ).fetchone()[0]
+        t0 = hb()
+        # Live lease refreshes; boundary age == STALL_AFTER is live.
+        self.assertTrue(pi_adapter._refresh_lease(
+            db, "pi-laptop", 1, now=t0 + STALL_AFTER))
+        self.assertEqual(hb(), t0 + STALL_AFTER)
+        # Expired same epoch: no change, however late the tick.
+        self.assertFalse(pi_adapter._refresh_lease(
+            db, "pi-laptop", 1, now=t0 + 2 * STALL_AFTER + 1))
+        self.assertEqual(hb(), t0 + STALL_AFTER)
+        # Takeover epoch is never refreshed by the old holder, and
+        # the heartbeat never moves backwards.
+        self.assertFalse(pi_adapter._refresh_lease(
+            db, "pi-laptop", 2, now=t0 + STALL_AFTER))
+        self.assertTrue(pi_adapter._refresh_lease(
+            db, "pi-laptop", 1, now=t0 + STALL_AFTER - 5))
+        self.assertEqual(hb(), t0 + STALL_AFTER)
+
+    def test_expired_refresh_attempt_result_stays_recoverable(self):
+        # End to end: lease expires mid-call and the adapter's late
+        # refresh tick cannot revive it, so the confirmed result is
+        # completed_uncommitted (recoverable), not a normal commit.
+        db = os.path.join(self.dir, "refresh-expiry.db")
+        def slow(action, node, sid, text, epoch=None, op_id=None):
+            self.clock.t += STALL_AFTER + 1  # lease expires mid-wait
+            refreshed = pi_adapter._refresh_lease(
+                db, node, epoch, now=self.clock.t)
+            assert not refreshed, "expired epoch must not revive"
+            return {"echo": action}
+        hub = Hub(db, slow, now=self.clock)
+        hub.lease("pi-laptop", "h")
+        with self.assertRaises(HubError) as e:
+            hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+        self.assertEqual(e.exception.code, 503)
+        row = hub.db.execute(
+            "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
+        self.assertIsNone(row)  # not a normal commit
+        recon = hub.reconciliations()
+        self.assertEqual(len(recon), 1)
+        self.assertEqual(recon[0]["disposition"], "completed_uncommitted")
+        hub.reconcile("h", recon[0]["op_id"], "applied")
+        row = hub.db.execute(
+            "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
+        self.assertEqual(row[0], "idle")  # recoverable, then persisted
 
     def test_validation_rejections_audited_without_prompt(self):
         self.hub.lease("pi-laptop", "h")

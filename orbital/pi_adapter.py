@@ -9,6 +9,32 @@ fails closed before any ACP call).
 Permission deny always. No shell; argv list only."""
 import os, re, sqlite3, subprocess, sys, threading, time
 
+STALL_AFTER = 30  # seconds; identical to hub.STALL_AFTER
+
+def _refresh_lease(db, node, epoch, now=None):
+    """Refresh the holder heartbeat while an admitted command runs.
+
+    One atomic UPDATE carrying the hub's live-lease predicate
+    (exact epoch AND heartbeat age <= STALL_AFTER): a refresh that
+    arrives after expiry — adapter paused, thread delayed — must
+    NOT revive the stalled epoch, exactly like a late hub
+    heartbeat. The lease then stays expired, so the hub commit
+    check fences the result into completed_uncommitted
+    (recoverable) instead of a normal commit. Never moves the
+    heartbeat backwards. Returns True iff the row was refreshed."""
+    t = time.time() if now is None else now
+    con = sqlite3.connect(db, timeout=5)
+    try:
+        cur = con.execute(
+            "UPDATE nodes SET heartbeat_at=MAX(heartbeat_at,?)"
+            " WHERE node_id=? AND lease_epoch=?"
+            " AND ? - heartbeat_at <= ?",
+            (t, node, epoch, t, STALL_AFTER))
+        con.commit()
+        return cur.rowcount == 1
+    finally:
+        con.close()
+
 def _disposition(disp):
     """Adapter-owned terminal disposition sentinel, written to stderr
     AFTER any forwarded child output so it is the last word: child
@@ -217,20 +243,17 @@ def main():
         os.write(launch_w, b"K")
     # Lease refresh while the admitted command runs: the adapter is
     # the holder's agent, so a paused child / long send does not
-    # expire the lease under a legitimately admitted op. Refresh is
-    # epoch-guarded; a takeover epoch never gets refreshed by us.
+    # expire the lease under a legitimately admitted op. Refresh
+    # carries the hub live-lease predicate atomically (see
+    # _refresh_lease): a takeover epoch never gets refreshed by us,
+    # and an already-expired epoch is never revived by a late tick.
     hb_stop = threading.Event()
     def _lease_refresh():
         db = os.environ.get("ORBITAL_HUB_DB")
         node = os.environ.get("ORBITAL_NODE")
         while not hb_stop.wait(10):
             try:
-                con = sqlite3.connect(db, timeout=5)
-                con.execute(
-                    "UPDATE nodes SET heartbeat_at=?"
-                    " WHERE node_id=? AND lease_epoch=?",
-                    (time.time(), node, epoch))
-                con.commit(); con.close()
+                _refresh_lease(db, node, epoch)
             except Exception:
                 pass
     hb = threading.Thread(target=_lease_refresh, daemon=True)
