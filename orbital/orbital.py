@@ -165,6 +165,12 @@ def atomic_write(path, obj):
     with open(tmp, "w") as f:
         json.dump(obj, f); f.flush(); os.fsync(f.fileno())
     os.replace(tmp, path)
+    try:  # durability of the rename itself, not just the file bytes
+        dfd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+    except Exception:
+        pass
 
 def feed():
     try:
@@ -327,11 +333,12 @@ def mailbox_projection(now=None):
 ACP_STATES = {"running", "idle", "waiting", "done", "failed", "closed", "offline"}
 ACP_CAPS = ("steer", "interrupt", "cancel", "permission")
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
-def _acp_backend_url():
-    url = _env("ORBITAL_ACP_BACKEND_URL")
+def _safe_backend_url(url):
     if url.startswith("https://") or re.match(r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$)", url):
         return url
     return ""
+def _acp_backend_url():
+    return _safe_backend_url(_env("ORBITAL_ACP_BACKEND_URL"))
 def _acp_configured():
     """Intercept controls only advertised when the full path exists:
     safe backend URL + separate send-permission token + backend credential.
@@ -436,6 +443,139 @@ def validate_acp_action(d, proj, now=None):
                     "action_hash": perm["action_hash"],
                     "expires_at": perm["expires_at"]})
     return out, None
+
+OP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+def _acp_ops_load():
+    """Durable operation/audit records. Missing file = empty; a present
+    but unreadable/corrupt store raises so dispatch fails closed BEFORE
+    sending (silently resetting it would lose dedupe identity)."""
+    try:
+        with open(ACP_ACTIONS) as f:
+            ops = json.load(f)
+    except FileNotFoundError:
+        return []
+    if not isinstance(ops, list) or any(not isinstance(r, dict) for r in ops):
+        raise ValueError("corrupt acp action store")
+    return ops
+def _acp_ops_save(ops):
+    # Retention must never evict a pending/unknown operation: losing its
+    # identity would let a retry re-send an action that may have applied.
+    keep = ops[-200:]
+    keep_ids = {id(r) for r in keep}
+    keep = [r for r in ops if r.get("state") in ("pending", "unknown")
+            and id(r) not in keep_ids] + keep
+    atomic_write(ACP_ACTIONS, keep)
+def _acp_fingerprint(clean):
+    return hashlib.sha256(json.dumps(
+        {"session_id": clean["session_id"], "action": clean["action"],
+         "request_id": clean.get("request_id"),
+         "action_hash": clean.get("action_hash"),
+         "text_hash": hashlib.sha256(clean["text"].encode()).hexdigest()
+                      if clean.get("text") else None},
+        sort_keys=True).encode()).hexdigest()
+def _acp_resp(rec, deduped=False):
+    return {"ok": rec["state"] == "confirmed", "id": rec["id"],
+            "operation_id": rec["operation_id"], "action": rec["action"],
+            "state": rec["state"], "deduped": deduped}
+def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
+    """One durable operation identity across attempts for every mutating
+    ACP action (steer/interrupt/cancel/approve/deny).
+
+    The pending record is persisted BEFORE the backend is called; if that
+    write fails nothing is sent. A timeout/network error or backend 5xx
+    after the request left is UNKNOWN, never a definite failure, and a
+    retry with the same operation_id reconciles via the authoritative
+    backend status (status_fn) instead of re-sending; only an explicit
+    backend 'not_found' permits a re-send, still under the same identity.
+    Backend 4xx is a definite rejection. Returns (http_code, body)."""
+    now = int(now or time.time())
+    if not (isinstance(operation_id, str) and OP_ID_RE.match(operation_id)):
+        return 400, {"error": "operation_id required"}
+    try:
+        ops = _acp_ops_load()
+    except Exception:
+        return 500, {"error": "audit store unreadable; action not sent"}
+    fp = _acp_fingerprint(clean)
+    rec = next((r for r in ops if r.get("operation_id") == operation_id), None)
+    if rec is not None and rec.get("fingerprint") != fp:
+        return 409, {"error": "operation_id already used for a different action"}
+    if rec is None and clean["action"] in ("approve", "deny"):
+        dedupe = hashlib.sha256(json.dumps(
+            {k: clean[k] for k in ("session_id", "request_id", "action_hash")},
+            sort_keys=True).encode()).hexdigest()
+        for prior in ops:
+            if prior.get("dedupe") == dedupe and \
+               prior.get("state") in ("pending", "unknown", "confirmed"):
+                if prior.get("action") != clean["action"]:
+                    return 409, {"error": "permission already decided differently"}
+                code = 200 if prior["state"] == "confirmed" else 202
+                return code, _acp_resp(prior, deduped=True)
+    else:
+        dedupe = rec.get("dedupe") if rec else None
+    if rec is not None:
+        if rec["state"] == "confirmed":
+            return 200, _acp_resp(rec, deduped=True)
+        if rec["state"] == "rejected":
+            return 502, _acp_resp(rec, deduped=True)
+        # pending/unknown: reconcile, never blindly re-send.
+        state = None
+        if status_fn is not None:
+            try: state = status_fn(operation_id)
+            except Exception: state = None
+        if state in ("confirmed", "rejected"):
+            rec["state"] = state; rec["updated_at"] = now
+            try: _acp_ops_save(ops)
+            except Exception: pass  # retry reconciles again; state is backend truth
+            return (200 if state == "confirmed" else 502), _acp_resp(rec, deduped=True)
+        if state != "not_found":
+            rec["state"] = "unknown"
+            return 202, _acp_resp(rec, deduped=True)
+        # Backend authoritatively has no such operation: safe to send
+        # under the SAME durable identity below.
+    else:
+        rec = {"id": hashlib.sha256(operation_id.encode()).hexdigest()[:16],
+               "operation_id": operation_id, "fingerprint": fp,
+               "dedupe": dedupe, "state": "pending", "attempts": 0,
+               "ts": now, "updated_at": now, "operator": OPERATOR_ID,
+               "session_id": clean["session_id"], "action": clean["action"],
+               "request_id": clean.get("request_id"),
+               "action_hash": clean.get("action_hash")}  # no steer text stored
+        ops.append(rec)
+    rec["attempts"] = int(rec.get("attempts") or 0) + 1
+    rec["state"] = "pending"; rec["updated_at"] = now
+    try:
+        _acp_ops_save(ops)  # durable identity BEFORE the remote action
+    except Exception:
+        return 500, {"error": "audit persist failed; action not sent"}
+    payload = {**clean, "operation_id": operation_id,
+               "operator": OPERATOR_ID, "ts": now}
+    try:
+        code, _body = post_fn(payload)
+    except Exception:
+        # Request may have been accepted before the timeout/error.
+        rec["state"] = "unknown"; rec["updated_at"] = int(time.time())
+        try: _acp_ops_save(ops)
+        except Exception: pass
+        return 202, _acp_resp(rec)
+    if 200 <= code < 300:
+        rec["state"] = "confirmed"; rec["updated_at"] = int(time.time())
+        try:
+            _acp_ops_save(ops)
+        except Exception:
+            # Backend applied it; local record stays pending on disk, so
+            # report unknown and let a same-identity retry reconcile.
+            rec["state"] = "unknown"
+            return 202, _acp_resp(rec)
+        return 200, _acp_resp(rec)
+    if code >= 500:
+        rec["state"] = "unknown"; rec["updated_at"] = int(time.time())
+        try: _acp_ops_save(ops)
+        except Exception: pass
+        return 202, _acp_resp(rec)
+    rec["state"] = "rejected"; rec["updated_at"] = int(time.time())
+    try: _acp_ops_save(ops)
+    except Exception: pass
+    return 502, _acp_resp(rec)
 
 HTML = r"""<!doctype html><html lang="id" data-theme="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>ORBITAL Console — Oracle</title>
@@ -737,11 +877,22 @@ async function acpAction(extra){const s=acpSess();if(!s)return;
 const tok=$('acpSendToken').value.trim();
 if(!tok){$('acpNote').textContent='× ACP send token terpisah wajib diisi — operator token saja tidak cukup.';return}
 const body={session_id:s.id,...extra};
+// One durable operation_id per intent: a retry after pending/unknown
+// reuses the SAME identity so the server reconciles instead of re-sending.
+const pendKey=JSON.stringify(body);
+let pend={};try{pend=JSON.parse(sessionStorage.getItem('orbitalAcpPending')||'{}')}catch(e){pend={}}
+if(!pend[pendKey])pend[pendKey]=(crypto.randomUUID?crypto.randomUUID():'op-'+Date.now()+'-'+Math.random().toString(36).slice(2));
+body.operation_id=pend[pendKey];
+sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend));
 if(!confirm('Aksi '+body.action+' ke session '+s.label+'?'+(body.action==='steer'?'\nSteer antre turn berikutnya.':'')))return;
 try{const r=await authFetch('/api/acp/action',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Acp-Send':tok},body:JSON.stringify(body)});
-const d=await r.json();if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+const d=await r.json();
+if(r.status===202||d.state==='unknown'||d.state==='pending'){
+$('acpNote').textContent='◷ pending/unknown: '+body.action+' mungkin sudah jalan di backend — jangan kirim aksi baru; klik aksi yang sama untuk reconcile dengan operation_id yang sama ('+body.operation_id.slice(0,8)+'…).';return}
+delete pend[pendKey];sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend));
+if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
 $('acpNote').textContent='Terkirim ke backend ACP: '+body.action+' · audit '+(d.id||'ok');if(body.action==='steer')$('acpText').value='';loadAcp()}
-catch(e){$('acpNote').textContent='× Gagal: '+e.message}}
+catch(e){$('acpNote').textContent='◷ pending/unknown: hasil '+body.action+' belum pasti ('+e.message+') — klik aksi yang sama untuk reconcile, operation_id sama dipakai ulang.'}}
 $('acpSendToken').value=sessionStorage.getItem('orbitalAcpSend')||'';
 $('acpSendToken').onchange=e=>sessionStorage.setItem('orbitalAcpSend',e.target.value);
 $('acpSteer').onclick=()=>acpAction({action:'steer',text:$('acpText').value});
@@ -873,8 +1024,21 @@ class H(BaseHTTPRequestHandler):
                     atomic_write(MAILBOX, mb)
                 if acp is not None:
                     atomic_write(ACP, acp)
+            # Ignored (invalid) projections are reported, never silent:
+            # the caller learns its snapshot was not applied.
+            ignored = [n for n, present, val in
+                       (("queue", "queue" in payload, q),
+                        ("mailbox", "mailbox" in payload, mb),
+                        ("acp", "acp" in payload, acp))
+                       if present and val is None]
+            if ignored:
+                EVENTS.append({"ts": int(time.time()),
+                               "event": "projection ignored (invalid): " + ",".join(ignored)})
             EVENTS.append({"ts": int(time.time()), "event": "feed updated"})
-            return self.sendb(200, '{"ok":true,"feed":true}')
+            return self.sendb(200, json.dumps(
+                {"ok": True, "feed": True,
+                 "queue": q is not None, "mailbox": mb is not None,
+                 "acp": acp is not None, "ignored": ignored}))
 
         if self.path == "/api/mailbox/compose":
             # Proxy to the SAME mailbox backend (owns auth/audit/kill-switch);
@@ -907,10 +1071,11 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self.sendb(502, '{"error":"mailbox backend unreachable"}')
         if self.path == "/api/acp/action":
-            # Intercept proxy to the ACP backend (owns session control +
-            # audit). Separate send permission; approval bound to the
-            # server-held pending permission (hash+expiry), replay-deduped
-            # under LOCK across validate+forward+persist.
+            # Intercept proxy to the ACP backend (owns session control).
+            # Separate send permission; approval bound to the server-held
+            # pending permission (hash+expiry). One durable operation
+            # identity persisted BEFORE forwarding (acp_dispatch), all
+            # under LOCK across validate+dispatch.
             send_tok = _env("ORBITAL_ACP_SEND_TOKEN")
             if not send_tok or not _authed(self.headers.get("X-Orbital-Acp-Send", ""), send_tok):
                 return self.sendb(403, '{"error":"separate ACP send permission required"}')
@@ -927,55 +1092,36 @@ class H(BaseHTTPRequestHandler):
                 clean, err = validate_acp_action(d, proj)
                 if err:
                     return self.sendb(409, json.dumps({"error": err}))
-                dedupe = None
-                if clean["action"] in ("approve", "deny"):
-                    dedupe = hashlib.sha256(json.dumps(
-                        {k: clean[k] for k in ("session_id", "request_id", "action_hash")},
-                        sort_keys=True).encode()).hexdigest()
-                    try:
-                        prior = json.load(open(ACP_ACTIONS))
-                        if not isinstance(prior, list): prior = []
-                    except Exception:
-                        prior = []
-                    for rec in prior:
-                        if rec.get("dedupe") == dedupe:
-                            if rec.get("action") == clean["action"]:
-                                return self.sendb(200, json.dumps(
-                                    {"ok": True, "id": rec["id"], "deduped": True}))
-                            return self.sendb(409, '{"error":"permission already decided differently"}')
-                import urllib.request
-                payload = {**clean, "operator": OPERATOR_ID, "ts": int(time.time())}
-                req = urllib.request.Request(_acp_backend_url(), method="POST",
-                    data=json.dumps(payload).encode(),
-                    headers={"Content-Type": "application/json",
-                             "Authorization": "Bearer " + _env("ORBITAL_ACP_TOKEN")})
+                import urllib.request, urllib.error, urllib.parse
                 class _NoRedirect(urllib.request.HTTPRedirectHandler):
                     def redirect_request(self, *a, **k): return None
-                try:
-                    with urllib.request.build_opener(_NoRedirect).open(req, timeout=10) as resp:
-                        body = resp.read(65536); code = resp.status
-                except Exception:
-                    return self.sendb(502, '{"error":"ACP backend unreachable"}')
-                if not (200 <= code < 300):
-                    return self.sendb(502, '{"error":"ACP backend rejected action"}')
-                rec = {"id": hashlib.sha256(json.dumps(
-                           {**clean, "ts": payload["ts"]}, sort_keys=True).encode()).hexdigest()[:16],
-                       "dedupe": dedupe, "ts": payload["ts"], "operator": OPERATOR_ID,
-                       "session_id": clean["session_id"], "action": clean["action"],
-                       "request_id": clean.get("request_id"),
-                       "action_hash": clean.get("action_hash")}  # no steer text in audit
-                try:
-                    prior = json.load(open(ACP_ACTIONS))
-                    if not isinstance(prior, list): prior = []
-                except Exception:
-                    prior = []
-                prior.append(rec)
-                try:
-                    atomic_write(ACP_ACTIONS, prior[-200:])
-                except Exception:
-                    return self.sendb(500, '{"error":"audit persist failed"}')
-                return self.sendb(200, json.dumps({"ok": True, "id": rec["id"],
-                                                   "action": clean["action"]}))
+                opener = urllib.request.build_opener(_NoRedirect)
+                def _post(payload):
+                    req = urllib.request.Request(_acp_backend_url(), method="POST",
+                        data=json.dumps(payload).encode(),
+                        headers={"Content-Type": "application/json",
+                                 "Authorization": "Bearer " + _env("ORBITAL_ACP_TOKEN")})
+                    try:
+                        with opener.open(req, timeout=10) as resp:
+                            return resp.status, resp.read(65536)
+                    except urllib.error.HTTPError as e:
+                        return e.code, e.read(65536)
+                    # URLError/timeout propagate: outcome unknown, not failure.
+                status_url = _safe_backend_url(_env("ORBITAL_ACP_STATUS_URL"))
+                def _status(operation_id):
+                    if not status_url:
+                        return None  # no authoritative status: stay unknown
+                    sep = "&" if "?" in status_url else "?"
+                    req = urllib.request.Request(
+                        status_url + sep + "operation_id=" +
+                        urllib.parse.quote(operation_id), method="GET",
+                        headers={"Authorization": "Bearer " + _env("ORBITAL_ACP_TOKEN")})
+                    with opener.open(req, timeout=5) as resp:
+                        d = json.loads(resp.read(65536))
+                    return d.get("state") if isinstance(d, dict) else None
+                code, body = acp_dispatch(clean, d.get("operation_id"),
+                                          _post, _status)
+                return self.sendb(code, json.dumps(body))
         if self.path == "/api/decision":  # record-only, never executes
             try:
                 d = json.loads(raw)

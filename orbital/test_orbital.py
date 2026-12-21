@@ -590,8 +590,118 @@ class AcpIntercept(unittest.TestCase):
         h = orbital.HTML
         for needle in ("ACP Sessions — Intercept", "antre turn berikutnya",
                        "one-turn tidak bisa", "deny-by-default", "floatMailbox",
-                       "read-only jujur", "X-Orbital-Acp-Send"):
+                       "read-only jujur", "X-Orbital-Acp-Send",
+                       "operation_id", "pending/unknown", "orbitalAcpPending"):
             self.assertIn(needle, h)
+
+class FakeAcpBackend:
+    """Authoritative backend: applies by operation_id once, can report
+    status per operation. Modes simulate accept-then-timeout etc."""
+    def __init__(self, mode="ok"):
+        self.mode = mode; self.posts = []; self.applied = {}
+    def post(self, payload):
+        self.posts.append(payload)
+        op = payload["operation_id"]
+        if self.mode == "reject":
+            return 400, None
+        if self.mode == "error5xx":
+            return 503, None
+        self.applied.setdefault(op, payload["action"])  # apply first
+        if self.mode == "accept_then_timeout":
+            raise TimeoutError("response lost after accept")
+        return 200, {"ok": True}
+    def status(self, operation_id):
+        return "confirmed" if operation_id in self.applied else "not_found"
+
+class AcpOperationIdentity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old = orbital.ACP_ACTIONS
+        orbital.ACP_ACTIONS = os.path.join(self.tmp, "acp_actions.json")
+    def tearDown(self):
+        orbital.ACP_ACTIONS = self.old
+    def clean(self, action="steer", **kw):
+        d = {"session_id": "s1", "action": action}
+        if action == "steer": d["text"] = "lanjut"
+        if action in ("approve", "deny"):
+            d.update(request_id="r1", action_hash="b" * 64,
+                     expires_at=int(time.time()) + 120)
+        d.update(kw); return d
+    def test_accept_then_timeout_retry_reconciles_no_resend(self):
+        be = FakeAcpBackend("accept_then_timeout")
+        code, body = orbital.acp_dispatch(self.clean(), "op-timeout-1", be.post, be.status)
+        self.assertEqual((code, body["state"]), (202, "unknown"))  # not definite failure
+        code, body = orbital.acp_dispatch(self.clean(), "op-timeout-1", be.post, be.status)
+        self.assertEqual((code, body["state"], body["deduped"]), (200, "confirmed", True))
+        self.assertEqual(len(be.posts), 1)  # never re-sent
+        self.assertEqual(list(be.applied.values()), ["steer"])
+    def test_audit_persist_failure_before_send_sends_nothing(self):
+        be = FakeAcpBackend()
+        real = orbital.atomic_write
+        orbital.atomic_write = lambda *a: (_ for _ in ()).throw(OSError("disk"))
+        try:
+            code, body = orbital.acp_dispatch(self.clean(), "op-disk-1", be.post, be.status)
+        finally:
+            orbital.atomic_write = real
+        self.assertEqual(code, 500); self.assertEqual(be.posts, [])
+    def test_audit_failure_after_accept_unknown_then_reconcile(self):
+        be = FakeAcpBackend()
+        real = orbital.atomic_write; calls = {"n": 0}
+        def flaky(path, obj):
+            calls["n"] += 1
+            if calls["n"] == 2: raise OSError("disk full on confirm")
+            return real(path, obj)
+        orbital.atomic_write = flaky
+        try:
+            code, body = orbital.acp_dispatch(self.clean("approve"), "op-disk-2", be.post, be.status)
+        finally:
+            orbital.atomic_write = real
+        self.assertEqual((code, body["state"]), (202, "unknown"))
+        code, body = orbital.acp_dispatch(self.clean("approve"), "op-disk-2", be.post, be.status)
+        self.assertEqual((code, body["state"]), (200, "confirmed"))
+        self.assertEqual(len(be.posts), 1)
+    def test_confirmed_retry_deduped_and_identity_conflict(self):
+        be = FakeAcpBackend()
+        self.assertEqual(orbital.acp_dispatch(self.clean(), "op-00001", be.post, be.status)[0], 200)
+        code, body = orbital.acp_dispatch(self.clean(), "op-00001", be.post, be.status)
+        self.assertTrue(body["deduped"]); self.assertEqual(len(be.posts), 1)
+        code, _ = orbital.acp_dispatch(self.clean(text="beda"), "op-00001", be.post, be.status)
+        self.assertEqual(code, 409); self.assertEqual(len(be.posts), 1)
+        self.assertEqual(orbital.acp_dispatch(self.clean(), "", be.post, be.status)[0], 400)
+    def test_unknown_approve_blocks_deny_and_same_action_resend(self):
+        be = FakeAcpBackend("accept_then_timeout")
+        orbital.acp_dispatch(self.clean("approve"), "op-a0001", be.post, be.status)
+        # No status fn: unknown stays unknown, no blind re-send.
+        code, body = orbital.acp_dispatch(self.clean("approve"), "op-a0002", be.post, None)
+        self.assertEqual((code, body["state"]), (202, "unknown"))
+        code, _ = orbital.acp_dispatch(self.clean("deny"), "op-d0001", be.post, None)
+        self.assertEqual(code, 409)
+        self.assertEqual(len(be.posts), 1)
+    def test_rejected_and_5xx_semantics(self):
+        be = FakeAcpBackend("reject")
+        code, body = orbital.acp_dispatch(self.clean("cancel"), "op-r0001", be.post, be.status)
+        self.assertEqual((code, body["state"]), (502, "rejected"))
+        code, body = orbital.acp_dispatch(self.clean("cancel"), "op-r0001", be.post, be.status)
+        self.assertTrue(body["deduped"]); self.assertEqual(len(be.posts), 1)
+        be5 = FakeAcpBackend("error5xx")
+        code, body = orbital.acp_dispatch(self.clean("interrupt"), "op-r0002", be5.post, be5.status)
+        self.assertEqual((code, body["state"]), (202, "unknown"))
+    def test_not_found_reconcile_resends_same_identity(self):
+        # First attempt died before backend saw it (record pending only).
+        rec = {"id": "x", "operation_id": "op-nf-001", "state": "pending",
+               "fingerprint": orbital._acp_fingerprint(self.clean()),
+               "dedupe": None, "attempts": 1, "action": "steer",
+               "session_id": "s1", "request_id": None, "action_hash": None}
+        json.dump([rec], open(orbital.ACP_ACTIONS, "w"))
+        be = FakeAcpBackend()
+        code, body = orbital.acp_dispatch(self.clean(), "op-nf-001", be.post, be.status)
+        self.assertEqual((code, body["state"]), (200, "confirmed"))
+        self.assertEqual([p["operation_id"] for p in be.posts], ["op-nf-001"])
+    def test_corrupt_store_fails_closed_no_send(self):
+        open(orbital.ACP_ACTIONS, "w").write("{corrupt")
+        be = FakeAcpBackend()
+        code, _ = orbital.acp_dispatch(self.clean(), "op-c0001", be.post, be.status)
+        self.assertEqual(code, 500); self.assertEqual(be.posts, [])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
