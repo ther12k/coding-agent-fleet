@@ -477,6 +477,86 @@ def _acp_resp(rec, deduped=False):
     return {"ok": rec["state"] == "confirmed", "id": rec["id"],
             "operation_id": rec["operation_id"], "action": rec["action"],
             "state": rec["state"], "deduped": deduped}
+def validate_acp_action_shape(d):
+    """Shape-only validation (no current projection): enough to bind a
+    retry to its stored operation identity/fingerprint for read-only
+    reconciliation. Current session/capability/permission/expiry are
+    revalidated separately before any NEW dispatch or re-dispatch."""
+    if not isinstance(d, dict): return None, "bad action"
+    action = d.get("action")
+    if action not in ("steer", "interrupt", "cancel", "approve", "deny"):
+        return None, "bad action"
+    if not _s(d.get("session_id"), 128) or not d["session_id"]:
+        return None, "bad session"
+    out = {"session_id": d["session_id"], "action": action}
+    if action == "steer":
+        if not _s(d.get("text"), 8000) or not d["text"].strip():
+            return None, "steer text required"
+        out["text"] = d["text"]
+    if action in ("approve", "deny"):
+        if not _s(d.get("request_id"), 128) or not d["request_id"]:
+            return None, "bad request"
+        if not (isinstance(d.get("action_hash"), str)
+                and HASH_RE.match(d["action_hash"])):
+            return None, "bad action hash"
+        if type(d.get("expires_at")) is not int:
+            return None, "bad expiry"
+        out.update({"request_id": d["request_id"],
+                    "action_hash": d["action_hash"],
+                    "expires_at": d["expires_at"]})
+    return out, None
+def _acp_dedupe(clean):
+    return hashlib.sha256(json.dumps(
+        {k: clean[k] for k in ("session_id", "request_id", "action_hash")},
+        sort_keys=True).encode()).hexdigest()
+def acp_reconcile(clean, operation_id, status_fn=None, now=None):
+    """Read-only status/reconciliation for a STORED operation, split from
+    new dispatch: never consults the current projection, so an accepted
+    approval whose pending permission has since been removed still
+    resolves via authoritative backend status. Caller must authenticate
+    first. Returns None when no stored operation matches (caller may
+    validate current projection and dispatch new), (0, {...}) when the
+    backend authoritatively reports not_found (caller must revalidate
+    current permission/expiry before any re-dispatch mutation), else
+    (http_code, body)."""
+    now = int(now or time.time())
+    if not (isinstance(operation_id, str) and OP_ID_RE.match(operation_id)):
+        return 400, {"error": "operation_id required"}
+    try:
+        ops = _acp_ops_load()
+    except Exception:
+        return 500, {"error": "audit store unreadable; action not sent"}
+    rec = next((r for r in ops if r.get("operation_id") == operation_id), None)
+    if rec is not None and rec.get("fingerprint") != _acp_fingerprint(clean):
+        return 409, {"error": "operation_id already used for a different action"}
+    if rec is None and clean["action"] in ("approve", "deny"):
+        dedupe = _acp_dedupe(clean)
+        for prior in ops:
+            if prior.get("dedupe") == dedupe and \
+               prior.get("state") in ("pending", "unknown", "confirmed"):
+                if prior.get("action") != clean["action"]:
+                    return 409, {"error": "permission already decided differently"}
+                rec = prior  # reconcile the stored decision, never re-send
+                break
+    if rec is None:
+        return None
+    if rec["state"] == "confirmed":
+        return 200, _acp_resp(rec, deduped=True)
+    if rec["state"] == "rejected":
+        return 502, _acp_resp(rec, deduped=True)
+    state = None
+    if status_fn is not None:
+        try: state = status_fn(rec["operation_id"])
+        except Exception: state = None
+    if state in ("confirmed", "rejected"):
+        rec["state"] = state; rec["updated_at"] = now
+        try: _acp_ops_save(ops)
+        except Exception: pass  # retry reconciles again; backend is truth
+        return (200 if state == "confirmed" else 502), _acp_resp(rec, deduped=True)
+    if state == "not_found":
+        return 0, {"redispatch": True, "operation_id": rec["operation_id"]}
+    rec["state"] = "unknown"
+    return 202, _acp_resp(rec, deduped=True)
 def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
     """One durable operation identity across attempts for every mutating
     ACP action (steer/interrupt/cancel/approve/deny).
@@ -1086,10 +1166,13 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self.sendb(400, '{"error":"bad json"}')
             with LOCK:
-                proj = acp_projection()
-                if proj.get("source") != "REAL-ACP" or proj.get("state") != "FRESH":
-                    return self.sendb(409, '{"error":"no fresh ACP snapshot"}')
-                clean, err = validate_acp_action(d, proj)
+                # Split paths: a retry of a STORED operation reconciles
+                # read-only via authoritative status (auth above), never
+                # through current-projection pending-permission validation
+                # -- the permission may already be gone because the action
+                # was accepted. Current projection is revalidated only
+                # before a new dispatch or a not_found re-dispatch.
+                shape, err = validate_acp_action_shape(d)
                 if err:
                     return self.sendb(409, json.dumps({"error": err}))
                 import urllib.request, urllib.error, urllib.parse
@@ -1119,8 +1202,24 @@ class H(BaseHTTPRequestHandler):
                     with opener.open(req, timeout=5) as resp:
                         d = json.loads(resp.read(65536))
                     return d.get("state") if isinstance(d, dict) else None
-                code, body = acp_dispatch(clean, d.get("operation_id"),
-                                          _post, _status)
+                rec = acp_reconcile(shape, d.get("operation_id"), _status)
+                if rec is not None and rec[0] != 0:
+                    return self.sendb(rec[0], json.dumps(rec[1]))
+                # New dispatch, or authoritative not_found re-dispatch:
+                # both are mutations, so revalidate the CURRENT
+                # projection (session, capability, pending permission,
+                # hash, expiry) immediately before sending.
+                proj = acp_projection()
+                if proj.get("source") != "REAL-ACP" or proj.get("state") != "FRESH":
+                    return self.sendb(409, '{"error":"no fresh ACP snapshot"}')
+                clean, err = validate_acp_action(d, proj)
+                if err:
+                    return self.sendb(409, json.dumps({"error": err}))
+                # Re-dispatch keeps the STORED identity (may differ from
+                # the retry's id when deduped by permission identity).
+                op_id = rec[1]["operation_id"] if rec is not None \
+                    else d.get("operation_id")
+                code, body = acp_dispatch(clean, op_id, _post, _status)
                 return self.sendb(code, json.dumps(body))
         if self.path == "/api/decision":  # record-only, never executes
             try:
