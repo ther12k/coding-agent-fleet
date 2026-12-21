@@ -810,6 +810,63 @@ class AcpReconcileHttp(unittest.TestCase):
         code, _ = self.act(dict(body, action="deny"))
         self.assertEqual(code, 409)
         self.assertEqual(len(self.posts), 1)
+    def test_reload_unknown_entry_visible_status_only_reconcile(self):
+        # Dot R3 P2: accepted-then-timeout + refresh removes the
+        # permission card; the durable unknown entry must stay visible
+        # with an authenticated status-only control, no new dispatch.
+        import urllib.request, urllib.error
+        snap = good_acp()
+        exp = snap["sessions"][0]["pending_permissions"][0]["expires_at"]
+        json.dump(snap, open(orbital.ACP, "w"))
+        body = {"session_id": "s1", "action": "approve", "request_id": "r1",
+                "action_hash": "b" * 64, "expires_at": exp,
+                "operation_id": "op-reload-1"}
+        code, resp = self.act(body)
+        self.assertEqual((code, resp["state"]), (202, "unknown"))
+        self.assertEqual(len(self.posts), 1)
+        snap["sessions"][0]["pending_permissions"] = []  # card removed
+        snap["collected_at"] = int(time.time())
+        json.dump(snap, open(orbital.ACP, "w"))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/acp",
+            headers={"X-Orbital-Operator": "op-test"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            proj = json.loads(resp.read())
+        ops = proj["operations"]
+        self.assertEqual([(o["operation_id"], o["state"], o["action"])
+                          for o in ops],
+                         [("op-reload-1", "unknown", "approve")])
+        blob = json.dumps(proj)
+        for secret in ("send-test", "backend-test", "secret-never-projected",
+                       "b" * 64):
+            self.assertNotIn(secret, blob)
+        self.assertIn("data-reconcile", orbital.HTML)
+        def reconcile(payload, headers=None):
+            h = {"Content-Type": "application/json",
+                 "X-Orbital-Operator": "op-test",
+                 "X-Orbital-Acp-Send": "send-test", **(headers or {})}
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/acp/reconcile",
+                method="POST", data=json.dumps(payload).encode(), headers=h)
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read() or b"{}")
+        # Extra client-supplied identity fields are refused: stored
+        # operation identity is the only source of truth.
+        code, _ = reconcile({"operation_id": "op-reload-1",
+                             "action": "deny", "text": "x"})
+        self.assertEqual(code, 400)
+        code, _ = reconcile({"operation_id": "op-reload-1"},
+                            {"X-Orbital-Acp-Send": "wrong"})
+        self.assertEqual(code, 403)
+        code, resp = reconcile({"operation_id": "op-reload-1"})
+        self.assertEqual((code, resp["state"]), (200, "confirmed"))
+        self.assertEqual(len(self.posts), 1)  # no new dispatch
+        # Confirmed entry leaves the pending/unknown list.
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(json.loads(resp.read())["operations"], [])
     def test_not_found_redispatch_revalidates_current_permission(self):
         snap = good_acp()
         exp = snap["sessions"][0]["pending_permissions"][0]["expires_at"]

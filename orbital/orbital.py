@@ -394,7 +394,8 @@ def validate_acp(d, now=None):
 def acp_projection(now=None):
     now = int(now or time.time())
     empty = {"sessions": [], "backend_configured": _acp_configured(),
-             "steer_semantics": "queued-next-turn"}
+             "steer_semantics": "queued-next-turn",
+             "operations": acp_operations()}
     try:
         raw = json.load(open(ACP))
     except FileNotFoundError:
@@ -406,6 +407,10 @@ def acp_projection(now=None):
         return {"source": "INVALID", "state": "OFFLINE", "as_of": None, **empty}
     d["backend_configured"] = _acp_configured()  # env truth, not snapshot claim
     d["state"] = "FRESH" if now - d["collected_at"] <= FEED_MAX_AGE else "STALE"
+    # Durable pending/unknown operations stay visible after refresh even
+    # when the permission card is gone (accepted-then-timeout): the user
+    # entry must not vanish leaving only an ID in sessionStorage.
+    d["operations"] = acp_operations()
     return d
 def validate_acp_action(d, proj, now=None):
     """Return (cleaned, None) or (None, error). Approval is bound to the
@@ -477,6 +482,64 @@ def _acp_resp(rec, deduped=False):
     return {"ok": rec["state"] == "confirmed", "id": rec["id"],
             "operation_id": rec["operation_id"], "action": rec["action"],
             "state": rec["state"], "deduped": deduped}
+def acp_operations():
+    """Whitelisted durable pending/unknown operations for the UI.
+    No steer text, token, fingerprint or action hash is projected."""
+    try:
+        ops = _acp_ops_load()
+    except Exception:
+        return []
+    out = []
+    for r in ops:
+        if r.get("state") not in ("pending", "unknown"):
+            continue
+        if not (isinstance(r.get("operation_id"), str)
+                and OP_ID_RE.match(r["operation_id"])):
+            continue
+        if r.get("action") not in ("steer", "interrupt", "cancel",
+                                   "approve", "deny"):
+            continue
+        if not _s(r.get("session_id"), 128) or not r["session_id"]:
+            continue
+        out.append({"operation_id": r["operation_id"],
+                    "session_id": r["session_id"], "action": r["action"],
+                    "request_id": r.get("request_id")
+                    if _s(r.get("request_id"), 128) else None,
+                    "state": r["state"],
+                    "updated_at": r.get("updated_at")
+                    if _qi(r.get("updated_at")) else None})
+    return out[-50:]
+def acp_status_only(operation_id, status_fn=None, now=None):
+    """Authenticated status-only reconcile by stored identity alone:
+    the client supplies ONLY operation_id; session/action/request/hash
+    come from the stored record, never from the request, and nothing
+    is ever dispatched (not_found stays unknown here, re-dispatch is a
+    separate explicitly revalidated action). Caller authenticates."""
+    now = int(now or time.time())
+    if not (isinstance(operation_id, str) and OP_ID_RE.match(operation_id)):
+        return 400, {"error": "operation_id required"}
+    try:
+        ops = _acp_ops_load()
+    except Exception:
+        return 500, {"error": "audit store unreadable; action not sent"}
+    rec = next((r for r in ops if r.get("operation_id") == operation_id), None)
+    if rec is None:
+        return 404, {"error": "unknown operation"}
+    if rec.get("state") == "confirmed":
+        return 200, _acp_resp(rec, deduped=True)
+    if rec.get("state") == "rejected":
+        return 502, _acp_resp(rec, deduped=True)
+    state = None
+    if status_fn is not None:
+        try: state = status_fn(operation_id)
+        except Exception: state = None
+    if state in ("confirmed", "rejected"):
+        rec["state"] = state; rec["updated_at"] = now
+        try: _acp_ops_save(ops)
+        except Exception: pass  # retry reconciles again; backend is truth
+        return (200 if state == "confirmed" else 502), _acp_resp(rec, deduped=True)
+    rec["state"] = "unknown"
+    return 202, _acp_resp(rec, deduped=True)
 def validate_acp_action_shape(d):
     """Shape-only validation (no current projection): enough to bind a
     retry to its stored operation identity/fingerprint for read-only
@@ -619,7 +682,8 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
                "ts": now, "updated_at": now, "operator": OPERATOR_ID,
                "session_id": clean["session_id"], "action": clean["action"],
                "request_id": clean.get("request_id"),
-               "action_hash": clean.get("action_hash")}  # no steer text stored
+               "action_hash": clean.get("action_hash"),
+               "expires_at": clean.get("expires_at")}  # no steer text stored
         ops.append(rec)
     rec["attempts"] = int(rec.get("attempts") or 0) + 1
     rec["state"] = "pending"; rec["updated_at"] = now
@@ -950,7 +1014,22 @@ $('acpPerms').innerHTML=perms.map((p,i)=>`<div class="approval"><div class="warn
 <div class="actions"><button class="primary" data-perm="${i}" data-dec="approve" ${live&&caps.permission?'':'disabled'}>Approve</button>
 <button class="danger" data-perm="${i}" data-dec="deny" ${live&&caps.permission?'':'disabled'}>Deny</button></div></div>`).join('');
 document.querySelectorAll('[data-perm]').forEach(b=>b.onclick=()=>{const p=perms[+b.dataset.perm];
-acpAction({action:b.dataset.dec,request_id:p.request_id,action_hash:p.action_hash,expires_at:p.expires_at})})}
+acpAction({action:b.dataset.dec,request_id:p.request_id,action_hash:p.action_hash,expires_at:p.expires_at})});
+const ops=(a.operations||[]).filter(o=>s&&o.session_id===s.id);
+if(ops.length)$('acpPerms').innerHTML+=ops.map(o=>`<div class="approval"><div class="warn">◷ Operasi ${esc(o.state)} — hasil belum pasti</div>
+<h3>${esc(o.action)}${o.request_id?' · '+esc(o.request_id):''}</h3>
+<p>Aksi mungkin sudah jalan di backend. Cek status saja — tidak mengirim aksi baru.</p>
+<div class="kv"><span>Operation</span><b>${esc(o.operation_id.slice(0,8))}…</b></div>
+<div class="actions"><button data-reconcile="${esc(o.operation_id)}" ${live?'':'disabled'}>Cek status (reconcile)</button></div></div>`).join('');
+document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>acpReconcile(b.dataset.reconcile))}
+async function acpReconcile(operation_id){const tok=$('acpSendToken').value.trim();
+if(!tok){$('acpNote').textContent='× ACP send token terpisah wajib diisi — operator token saja tidak cukup.';return}
+try{const r=await authFetch('/api/acp/reconcile',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Acp-Send':tok},body:JSON.stringify({operation_id})});
+const d=await r.json();
+if(d.state==='confirmed'){$('acpNote').textContent='✓ Terkonfirmasi backend — tidak ada aksi baru dikirim.';loadAcp();return}
+if(r.status===202||d.state==='unknown'||d.state==='pending'){$('acpNote').textContent='◷ Masih pending/unknown — cek status lagi nanti, jangan kirim aksi baru.';return}
+throw new Error(d.error||('HTTP '+r.status))}
+catch(e){$('acpNote').textContent='◷ Cek status belum pasti ('+e.message+') — operasi tetap tersimpan, coba lagi.'}}
 async function loadAcp(){try{const r=await authFetch('/api/acp');if(!r.ok)throw new Error('HTTP '+r.status);acpCache=await r.json();renderAcp()}
 catch(e){acpCache=null;$('acpState').textContent='OFFLINE';$('acpRail').innerHTML='<div class="empty"><b>ACP offline</b>Endpoint belum tersedia ('+esc(e.message)+').</div>'}}
 async function acpAction(extra){const s=acpSess();if(!s)return;
@@ -1056,7 +1135,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/hook":
             if not _authed((self.headers.get("Authorization") or "").removeprefix("Bearer "), HOOK_TOKEN):
                 return self.sendb(401, '{"error":"unauthorized"}')
-        elif self.path in ("/api/decision", "/api/mailbox/compose", "/api/acp/action"):
+        elif self.path in ("/api/decision", "/api/mailbox/compose", "/api/acp/action", "/api/acp/reconcile"):
             if not self._operator():
                 return self.sendb(401, '{"error":"operator auth required"}')
         else:
@@ -1150,6 +1229,40 @@ class H(BaseHTTPRequestHandler):
                     return self.sendb(resp.status, resp.read(65536))
             except Exception:
                 return self.sendb(502, '{"error":"mailbox backend unreachable"}')
+        if self.path == "/api/acp/reconcile":
+            # Status-only control for a durable pending/unknown entry:
+            # operator + separate ACP send permission, body is ONLY
+            # operation_id, identity comes from the stored record and
+            # nothing is dispatched.
+            send_tok = _env("ORBITAL_ACP_SEND_TOKEN")
+            if not send_tok or not _authed(self.headers.get("X-Orbital-Acp-Send", ""), send_tok):
+                return self.sendb(403, '{"error":"separate ACP send permission required"}')
+            if not _acp_configured():
+                return self.sendb(503, '{"error":"ACP intercept backend not configured"}')
+            try:
+                d = json.loads(raw)
+            except Exception:
+                return self.sendb(400, '{"error":"bad json"}')
+            if not isinstance(d, dict) or set(d) != {"operation_id"}:
+                return self.sendb(400, '{"error":"operation_id only"}')
+            with LOCK:
+                import urllib.request, urllib.parse
+                status_url = _safe_backend_url(_env("ORBITAL_ACP_STATUS_URL"))
+                def _status(operation_id):
+                    if not status_url:
+                        return None
+                    sep = "&" if "?" in status_url else "?"
+                    req = urllib.request.Request(
+                        status_url + sep + "operation_id=" +
+                        urllib.parse.quote(operation_id), method="GET",
+                        headers={"Authorization": "Bearer " + _env("ORBITAL_ACP_TOKEN")})
+                    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                        def redirect_request(self, *a, **k): return None
+                    with urllib.request.build_opener(_NoRedirect).open(req, timeout=5) as resp:
+                        d2 = json.loads(resp.read(65536))
+                    return d2.get("state") if isinstance(d2, dict) else None
+                code, body = acp_status_only(d.get("operation_id"), _status)
+                return self.sendb(code, json.dumps(body))
         if self.path == "/api/acp/action":
             # Intercept proxy to the ACP backend (owns session control).
             # Separate send permission; approval bound to the server-held
