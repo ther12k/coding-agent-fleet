@@ -920,5 +920,30 @@ console.log(JSON.stringify({perms:els.acpPerms.innerHTML,
         self.assertFalse(out["tokenDisabled"])
         self.assertEqual(out["dispatch"], 0)
 
+    def test_reconcile_rejected_render_explicit_refresh(self):
+        # Dot R5 P3: rejected reconcile response renders explicitly and
+        # refreshes (removing the cached unknown op), no new dispatch.
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        fn = html[html.index("async function acpReconcile"):
+                  html.index("async function loadAcp")]
+        script = """
+const els={acpSendToken:{value:'tok'},acpNote:{textContent:''}};
+const $=id=>els[id];
+let loads=0;const loadAcp=()=>loads++;
+const authFetch=async()=>({status:502,json:async()=>({state:'rejected'})});
+""" + fn + """
+(async()=>{await acpReconcile('op-rej-1');
+console.log(JSON.stringify({note:els.acpNote.textContent,loads}))})();"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertIn("rejected", out["note"])
+        self.assertIn("tidak diterapkan", out["note"])
+        self.assertEqual(out["loads"], 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1027,6 +1027,7 @@ if(!tok){$('acpNote').textContent='× ACP send token terpisah wajib diisi — op
 try{const r=await authFetch('/api/acp/reconcile',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Acp-Send':tok},body:JSON.stringify({operation_id})});
 const d=await r.json();
 if(d.state==='confirmed'){$('acpNote').textContent='✓ Terkonfirmasi backend — tidak ada aksi baru dikirim.';loadAcp();return}
+if(d.state==='rejected'){$('acpNote').textContent='× Ditolak backend (rejected) — aksi tidak diterapkan, tidak ada aksi baru dikirim.';loadAcp();return}
 if(r.status===202||d.state==='unknown'||d.state==='pending'){$('acpNote').textContent='◷ Masih pending/unknown — cek status lagi nanti, jangan kirim aksi baru.';return}
 throw new Error(d.error||('HTTP '+r.status))}
 catch(e){$('acpNote').textContent='◷ Cek status belum pasti ('+e.message+') — operasi tetap tersimpan, coba lagi.'}}
