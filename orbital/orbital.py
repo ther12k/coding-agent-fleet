@@ -1002,9 +1002,9 @@ $('acpTranscript').innerHTML=tr.length?tr.map(t=>`<div class="msg"><div class="a
 :'<div class="empty"><b>Transcript kosong</b>Belum ada transcript session ini dari snapshot.</div>';
 $('acpSteer').disabled=!(live&&caps.steer);$('acpText').disabled=!(live&&caps.steer);
 $('acpInterrupt').disabled=!(live&&caps.interrupt);$('acpCancel').disabled=!(live&&caps.cancel);
-$('acpSendToken').disabled=!live;
+$('acpSendToken').disabled=!a.backend_configured; // status-only reconcile needs auth+backend, not FRESH projection
 if(!a.backend_configured)$('acpNote').textContent='Backend intercept belum terkonfigurasi penuh (URL aman + send token + credential) — panel read-only jujur, tidak ada aksi palsu. Steer = antre turn berikutnya; one-turn tidak bisa di-intercept.';
-else if(a.state!=='FRESH')$('acpNote').textContent='Snapshot ACP '+a.state+' — aksi dinonaktifkan sampai data FRESH.';
+else if(a.state!=='FRESH')$('acpNote').textContent='Snapshot ACP '+a.state+' — aksi baru dinonaktifkan sampai data FRESH; cek status operasi unknown tetap bisa (status-only).';
 const perms=s?s.pending_permissions||[]:[];
 $('acpPerms').innerHTML=perms.map((p,i)=>`<div class="approval"><div class="warn">⚠ Permission request — deny-by-default</div>
 <h3>${esc(p.tool)}</h3><p>${esc(p.summary)}</p>
@@ -1015,12 +1015,12 @@ $('acpPerms').innerHTML=perms.map((p,i)=>`<div class="approval"><div class="warn
 <button class="danger" data-perm="${i}" data-dec="deny" ${live&&caps.permission?'':'disabled'}>Deny</button></div></div>`).join('');
 document.querySelectorAll('[data-perm]').forEach(b=>b.onclick=()=>{const p=perms[+b.dataset.perm];
 acpAction({action:b.dataset.dec,request_id:p.request_id,action_hash:p.action_hash,expires_at:p.expires_at})});
-const ops=(a.operations||[]).filter(o=>s&&o.session_id===s.id);
+const ops=a.operations||[]; // durable unknown independent of session list/selection
 if(ops.length)$('acpPerms').innerHTML+=ops.map(o=>`<div class="approval"><div class="warn">◷ Operasi ${esc(o.state)} — hasil belum pasti</div>
-<h3>${esc(o.action)}${o.request_id?' · '+esc(o.request_id):''}</h3>
+<h3>${esc(o.action)}${o.request_id?' · '+esc(o.request_id):''}</h3><p>Session ${esc(o.session_id||'-')}</p>
 <p>Aksi mungkin sudah jalan di backend. Cek status saja — tidak mengirim aksi baru.</p>
 <div class="kv"><span>Operation</span><b>${esc(o.operation_id.slice(0,8))}…</b></div>
-<div class="actions"><button data-reconcile="${esc(o.operation_id)}" ${live?'':'disabled'}>Cek status (reconcile)</button></div></div>`).join('');
+<div class="actions"><button data-reconcile="${esc(o.operation_id)}" ${a.backend_configured?'':'disabled'}>Cek status (reconcile)</button></div></div>`).join('');
 document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>acpReconcile(b.dataset.reconcile))}
 async function acpReconcile(operation_id){const tok=$('acpSendToken').value.trim();
 if(!tok){$('acpNote').textContent='× ACP send token terpisah wajib diisi — operator token saja tidak cukup.';return}

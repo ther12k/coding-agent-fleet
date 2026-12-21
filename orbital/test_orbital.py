@@ -888,5 +888,37 @@ class AcpReconcileHttp(unittest.TestCase):
         self.assertEqual(code, 409)
         self.assertEqual(self.posts, [])
 
+    def test_render_unknown_independent_session_absent_stale(self):
+        # Dot R4 P2: actual renderAcp with session absent + STALE
+        # projection: durable unknown still rendered, reconcile enabled
+        # (auth/backend gate, not freshness), zero dispatch on render.
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        esc = html[html.index("const esc="):html.index("const stHtml=")]
+        fn = html[html.index("let acpCache"):html.index("async function acpReconcile")]
+        script = esc + """
+const els={};const mk=()=>({textContent:'',innerHTML:'',disabled:false,value:'',dataset:{}});
+const $=id=>els[id]||(els[id]=mk());
+let dispatch=0;const acpAction=()=>dispatch++;const acpReconcile=()=>dispatch++;
+global.document={querySelectorAll:()=>[]};
+""" + fn + """
+acpCache={state:'STALE',backend_configured:true,sessions:[],
+ operations:[{operation_id:'op-absent-1',state:'unknown',action:'approve',
+              session_id:'gone',request_id:'r9'}]};
+renderAcp();
+console.log(JSON.stringify({perms:els.acpPerms.innerHTML,
+ tokenDisabled:els.acpSendToken.disabled,dispatch}));"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertIn('data-reconcile="op-absent-1"', out["perms"])
+        self.assertIn("Session gone", out["perms"])
+        self.assertNotIn("disabled", out["perms"].split("data-reconcile")[1])
+        self.assertFalse(out["tokenDisabled"])
+        self.assertEqual(out["dispatch"], 0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
