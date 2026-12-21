@@ -540,5 +540,58 @@ class Dot76Regression(HttpAuthDecision):
             now = open(p, "rb").read() if os.path.exists(p) else None
             self.assertEqual(now, DEFAULT_SENTINEL[n], f"default {n} path was written by tests")
 
+def good_acp(**kw):
+    now = int(time.time())
+    d = {"collected_at": now, "sessions": [{
+        "id": "s1", "label": "Claude laptop", "adapter": "claude", "state": "running",
+        "capabilities": {"steer": True, "interrupt": True, "cancel": True, "permission": True},
+        "transcript": ["halo"], "token": "secret-never-projected",
+        "pending_permissions": [{"request_id": "r1", "tool": "bash", "summary": "run tests",
+                                 "action_hash": "b" * 64, "expires_at": now + 120}]}]}
+    d.update(kw); return d
+
+class AcpIntercept(unittest.TestCase):
+    def test_validate_whitelist_and_caps(self):
+        d = orbital.validate_acp(good_acp())
+        self.assertEqual(d["sessions"][0]["label"], "Claude laptop")
+        self.assertNotIn("token", json.dumps(d))
+        self.assertEqual(d["steer_semantics"], "queued-next-turn")
+        bad = good_acp(); bad["sessions"][0]["capabilities"]["steer"] = "yes"
+        self.assertIsNone(orbital.validate_acp(bad))
+        dup = good_acp(); dup["sessions"] = dup["sessions"] * 2
+        self.assertIsNone(orbital.validate_acp(dup))
+    def test_action_binding_hash_expiry_capability(self):
+        proj = orbital.validate_acp(good_acp()); now = int(time.time())
+        ok, err = orbital.validate_acp_action(
+            {"session_id": "s1", "action": "approve", "request_id": "r1",
+             "action_hash": "b" * 64, "expires_at": proj["sessions"][0]["pending_permissions"][0]["expires_at"]},
+            proj, now=now)
+        self.assertIsNone(err); self.assertEqual(ok["action"], "approve")
+        for mutate in ({"action_hash": "c" * 64}, {"request_id": "nope"},
+                       {"expires_at": now + 9999}):
+            body = {"session_id": "s1", "action": "deny", "request_id": "r1",
+                    "action_hash": "b" * 64,
+                    "expires_at": proj["sessions"][0]["pending_permissions"][0]["expires_at"]}
+            body.update(mutate)
+            self.assertIsNotNone(orbital.validate_acp_action(body, proj, now=now)[1], mutate)
+        expired = orbital.validate_acp(good_acp())
+        expired["sessions"][0]["pending_permissions"][0]["expires_at"] = now - 1
+        body = {"session_id": "s1", "action": "approve", "request_id": "r1",
+                "action_hash": "b" * 64, "expires_at": now - 1}
+        self.assertIsNotNone(orbital.validate_acp_action(body, expired, now=now)[1])
+        nocap = orbital.validate_acp(good_acp())
+        nocap["sessions"][0]["capabilities"]["steer"] = False
+        self.assertIsNotNone(orbital.validate_acp_action(
+            {"session_id": "s1", "action": "steer", "text": "x"}, nocap, now=now)[1])
+        ok, err = orbital.validate_acp_action(
+            {"session_id": "s1", "action": "steer", "text": "lanjut"}, proj, now=now)
+        self.assertIsNone(err)
+    def test_ui_intercept_honest_and_floating_mailbox(self):
+        h = orbital.HTML
+        for needle in ("ACP Sessions — Intercept", "antre turn berikutnya",
+                       "one-turn tidak bisa", "deny-by-default", "floatMailbox",
+                       "read-only jujur", "X-Orbital-Acp-Send"):
+            self.assertIn(needle, h)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
