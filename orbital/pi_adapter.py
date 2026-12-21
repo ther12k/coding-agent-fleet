@@ -21,10 +21,18 @@ def _refresh_lease(db, node, epoch, now=None):
     heartbeat. The lease then stays expired, so the hub commit
     check fences the result into completed_uncommitted
     (recoverable) instead of a normal commit. Never moves the
-    heartbeat backwards. Returns True iff the row was refreshed."""
-    t = time.time() if now is None else now
+    heartbeat backwards. Returns True iff the row was refreshed.
+
+    The clock is read only AFTER the write lock is held: sampling
+    it before a lock wait (busy_timeout up to 5s) would let the
+    predicate judge liveness at queue time, refreshing a lease
+    that expired while this writer waited. `now` may be a number
+    (tests) or a callable invoked inside the lock."""
     con = sqlite3.connect(db, timeout=5)
     try:
+        con.execute("BEGIN IMMEDIATE")
+        t = time.time() if now is None else \
+            now() if callable(now) else now
         cur = con.execute(
             "UPDATE nodes SET heartbeat_at=MAX(heartbeat_at,?)"
             " WHERE node_id=? AND lease_epoch=?"

@@ -22,7 +22,13 @@ laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
   atomic UPDATE (exact epoch AND heartbeat age <= 30s), so a refresh
   tick delayed past expiry changes nothing instead of reviving the
   epoch; the confirmed result then fences at commit into
-  `completed_uncommitted` (recoverable), never a normal commit.
+  `completed_uncommitted` (recoverable), never a normal commit. The
+  refresh reads its clock only after acquiring the SQLite write
+  lock (BEGIN IMMEDIATE), so a writer queued behind another writer
+  judges expiry at lock acquisition, not queue time. Local recovery
+  is exactly that path and no more: the adapter refresh writes no
+  audit row of its own; the fence/reconcile outcomes are audited
+  hub-side, and re-lease (epoch +1) is the only way back.
 - **Admission/drain**: a command is admitted only under the exact
   current epoch with a live lease, and admission registers it
   in-flight atomically with that check. Takeover/re-lease is refused

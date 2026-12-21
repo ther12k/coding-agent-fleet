@@ -250,6 +250,50 @@ class HubTest(unittest.TestCase):
             db, "pi-laptop", 1, now=t0 + STALL_AFTER - 5))
         self.assertEqual(hb(), t0 + STALL_AFTER)
 
+    def test_refresh_clock_read_after_write_lock_wait(self):
+        # Writer-waiting regression: the refresh clock must be read
+        # after the SQLite write lock is acquired, not at queue
+        # time. Dummy clock is live (boundary) while the refresh
+        # waits behind another writer, then past expiry when the
+        # lock frees: the refresh must judge expiry then and change
+        # nothing. Sampling before the wait would refresh (revive).
+        import sqlite3, time as _time
+        self.hub.lease("pi-laptop", "h")
+        db = os.path.join(self.dir, "hub.db")
+        hb = lambda: self.hub.db.execute(
+            "SELECT heartbeat_at, lease_epoch FROM nodes"
+            " WHERE node_id='pi-laptop'").fetchone()
+        t0, epoch = hb()
+        self.clock.t = t0 + STALL_AFTER  # live at queue time
+        blocker = sqlite3.connect(db, timeout=5)
+        blocker.execute("BEGIN IMMEDIATE")
+        blocker.execute("UPDATE nodes SET heartbeat_at=heartbeat_at"
+                        " WHERE node_id='pi-laptop'")
+        result = {}
+        def refresh():
+            try:
+                result["ok"] = pi_adapter._refresh_lease(
+                    db, "pi-laptop", epoch, now=self.clock)
+            except Exception as e:  # surfaced by assertion below
+                result["err"] = e
+        th = threading.Thread(target=refresh)
+        th.start()
+        _time.sleep(0.5)
+        self.assertTrue(th.is_alive())  # genuinely waiting on lock
+        self.clock.t = t0 + 2 * STALL_AFTER + 1  # expires in queue
+        blocker.commit(); blocker.close()
+        th.join(timeout=10)
+        self.assertFalse(th.is_alive())
+        self.assertNotIn("err", result)
+        self.assertFalse(result["ok"])  # expired at lock acquisition
+        self.assertEqual(tuple(hb()), (t0, epoch))  # unchanged
+        # Recovery is re-lease only, epoch monotonic; the old
+        # holder's refresh stays fenced under the new epoch.
+        self.assertEqual(self.hub.lease("pi-laptop", "h")["lease_epoch"],
+                         epoch + 1)
+        self.assertFalse(pi_adapter._refresh_lease(
+            db, "pi-laptop", epoch, now=self.clock.t))
+
     def test_expired_refresh_attempt_result_stays_recoverable(self):
         # End to end: lease expires mid-call and the adapter's late
         # refresh tick cannot revive it, so the confirmed result is
