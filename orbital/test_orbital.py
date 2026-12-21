@@ -540,5 +540,410 @@ class Dot76Regression(HttpAuthDecision):
             now = open(p, "rb").read() if os.path.exists(p) else None
             self.assertEqual(now, DEFAULT_SENTINEL[n], f"default {n} path was written by tests")
 
+def good_acp(**kw):
+    now = int(time.time())
+    d = {"collected_at": now, "sessions": [{
+        "id": "s1", "label": "Claude laptop", "adapter": "claude", "state": "running",
+        "capabilities": {"steer": True, "interrupt": True, "cancel": True, "permission": True},
+        "transcript": ["halo"], "token": "secret-never-projected",
+        "pending_permissions": [{"request_id": "r1", "tool": "bash", "summary": "run tests",
+                                 "action_hash": "b" * 64, "expires_at": now + 120}]}]}
+    d.update(kw); return d
+
+class AcpIntercept(unittest.TestCase):
+    def test_validate_whitelist_and_caps(self):
+        d = orbital.validate_acp(good_acp())
+        self.assertEqual(d["sessions"][0]["label"], "Claude laptop")
+        self.assertNotIn("token", json.dumps(d))
+        self.assertEqual(d["steer_semantics"], "queued-next-turn")
+        bad = good_acp(); bad["sessions"][0]["capabilities"]["steer"] = "yes"
+        self.assertIsNone(orbital.validate_acp(bad))
+        dup = good_acp(); dup["sessions"] = dup["sessions"] * 2
+        self.assertIsNone(orbital.validate_acp(dup))
+    def test_action_binding_hash_expiry_capability(self):
+        proj = orbital.validate_acp(good_acp()); now = int(time.time())
+        ok, err = orbital.validate_acp_action(
+            {"session_id": "s1", "action": "approve", "request_id": "r1",
+             "action_hash": "b" * 64, "expires_at": proj["sessions"][0]["pending_permissions"][0]["expires_at"]},
+            proj, now=now)
+        self.assertIsNone(err); self.assertEqual(ok["action"], "approve")
+        for mutate in ({"action_hash": "c" * 64}, {"request_id": "nope"},
+                       {"expires_at": now + 9999}):
+            body = {"session_id": "s1", "action": "deny", "request_id": "r1",
+                    "action_hash": "b" * 64,
+                    "expires_at": proj["sessions"][0]["pending_permissions"][0]["expires_at"]}
+            body.update(mutate)
+            self.assertIsNotNone(orbital.validate_acp_action(body, proj, now=now)[1], mutate)
+        expired = orbital.validate_acp(good_acp())
+        expired["sessions"][0]["pending_permissions"][0]["expires_at"] = now - 1
+        body = {"session_id": "s1", "action": "approve", "request_id": "r1",
+                "action_hash": "b" * 64, "expires_at": now - 1}
+        self.assertIsNotNone(orbital.validate_acp_action(body, expired, now=now)[1])
+        nocap = orbital.validate_acp(good_acp())
+        nocap["sessions"][0]["capabilities"]["steer"] = False
+        self.assertIsNotNone(orbital.validate_acp_action(
+            {"session_id": "s1", "action": "steer", "text": "x"}, nocap, now=now)[1])
+        ok, err = orbital.validate_acp_action(
+            {"session_id": "s1", "action": "steer", "text": "lanjut"}, proj, now=now)
+        self.assertIsNone(err)
+    def test_ui_intercept_honest_and_floating_mailbox(self):
+        h = orbital.HTML
+        for needle in ("ACP Sessions — Intercept", "antre turn berikutnya",
+                       "one-turn tidak bisa", "deny-by-default", "floatMailbox",
+                       "read-only jujur", "X-Orbital-Acp-Send",
+                       "operation_id", "pending/unknown", "orbitalAcpPending"):
+            self.assertIn(needle, h)
+
+class FakeAcpBackend:
+    """Authoritative backend: applies by operation_id once, can report
+    status per operation. Modes simulate accept-then-timeout etc."""
+    def __init__(self, mode="ok"):
+        self.mode = mode; self.posts = []; self.applied = {}
+    def post(self, payload):
+        self.posts.append(payload)
+        op = payload["operation_id"]
+        if self.mode == "reject":
+            return 400, None
+        if self.mode == "error5xx":
+            return 503, None
+        self.applied.setdefault(op, payload["action"])  # apply first
+        if self.mode == "accept_then_timeout":
+            raise TimeoutError("response lost after accept")
+        return 200, {"ok": True}
+    def status(self, operation_id):
+        return "confirmed" if operation_id in self.applied else "not_found"
+
+class AcpOperationIdentity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old = orbital.ACP_ACTIONS
+        orbital.ACP_ACTIONS = os.path.join(self.tmp, "acp_actions.json")
+    def tearDown(self):
+        orbital.ACP_ACTIONS = self.old
+    def clean(self, action="steer", **kw):
+        d = {"session_id": "s1", "action": action}
+        if action == "steer": d["text"] = "lanjut"
+        if action in ("approve", "deny"):
+            d.update(request_id="r1", action_hash="b" * 64,
+                     expires_at=int(time.time()) + 120)
+        d.update(kw); return d
+    def test_accept_then_timeout_retry_reconciles_no_resend(self):
+        be = FakeAcpBackend("accept_then_timeout")
+        code, body = orbital.acp_dispatch(self.clean(), "op-timeout-1", be.post, be.status)
+        self.assertEqual((code, body["state"]), (202, "unknown"))  # not definite failure
+        code, body = orbital.acp_dispatch(self.clean(), "op-timeout-1", be.post, be.status)
+        self.assertEqual((code, body["state"], body["deduped"]), (200, "confirmed", True))
+        self.assertEqual(len(be.posts), 1)  # never re-sent
+        self.assertEqual(list(be.applied.values()), ["steer"])
+    def test_audit_persist_failure_before_send_sends_nothing(self):
+        be = FakeAcpBackend()
+        real = orbital.atomic_write
+        orbital.atomic_write = lambda *a: (_ for _ in ()).throw(OSError("disk"))
+        try:
+            code, body = orbital.acp_dispatch(self.clean(), "op-disk-1", be.post, be.status)
+        finally:
+            orbital.atomic_write = real
+        self.assertEqual(code, 500); self.assertEqual(be.posts, [])
+    def test_audit_failure_after_accept_unknown_then_reconcile(self):
+        be = FakeAcpBackend()
+        real = orbital.atomic_write; calls = {"n": 0}
+        def flaky(path, obj):
+            calls["n"] += 1
+            if calls["n"] == 2: raise OSError("disk full on confirm")
+            return real(path, obj)
+        orbital.atomic_write = flaky
+        try:
+            code, body = orbital.acp_dispatch(self.clean("approve"), "op-disk-2", be.post, be.status)
+        finally:
+            orbital.atomic_write = real
+        self.assertEqual((code, body["state"]), (202, "unknown"))
+        code, body = orbital.acp_dispatch(self.clean("approve"), "op-disk-2", be.post, be.status)
+        self.assertEqual((code, body["state"]), (200, "confirmed"))
+        self.assertEqual(len(be.posts), 1)
+    def test_confirmed_retry_deduped_and_identity_conflict(self):
+        be = FakeAcpBackend()
+        self.assertEqual(orbital.acp_dispatch(self.clean(), "op-00001", be.post, be.status)[0], 200)
+        code, body = orbital.acp_dispatch(self.clean(), "op-00001", be.post, be.status)
+        self.assertTrue(body["deduped"]); self.assertEqual(len(be.posts), 1)
+        code, _ = orbital.acp_dispatch(self.clean(text="beda"), "op-00001", be.post, be.status)
+        self.assertEqual(code, 409); self.assertEqual(len(be.posts), 1)
+        self.assertEqual(orbital.acp_dispatch(self.clean(), "", be.post, be.status)[0], 400)
+    def test_unknown_approve_blocks_deny_and_same_action_resend(self):
+        be = FakeAcpBackend("accept_then_timeout")
+        orbital.acp_dispatch(self.clean("approve"), "op-a0001", be.post, be.status)
+        # No status fn: unknown stays unknown, no blind re-send.
+        code, body = orbital.acp_dispatch(self.clean("approve"), "op-a0002", be.post, None)
+        self.assertEqual((code, body["state"]), (202, "unknown"))
+        code, _ = orbital.acp_dispatch(self.clean("deny"), "op-d0001", be.post, None)
+        self.assertEqual(code, 409)
+        self.assertEqual(len(be.posts), 1)
+    def test_rejected_and_5xx_semantics(self):
+        be = FakeAcpBackend("reject")
+        code, body = orbital.acp_dispatch(self.clean("cancel"), "op-r0001", be.post, be.status)
+        self.assertEqual((code, body["state"]), (502, "rejected"))
+        code, body = orbital.acp_dispatch(self.clean("cancel"), "op-r0001", be.post, be.status)
+        self.assertTrue(body["deduped"]); self.assertEqual(len(be.posts), 1)
+        be5 = FakeAcpBackend("error5xx")
+        code, body = orbital.acp_dispatch(self.clean("interrupt"), "op-r0002", be5.post, be5.status)
+        self.assertEqual((code, body["state"]), (202, "unknown"))
+    def test_not_found_reconcile_resends_same_identity(self):
+        # First attempt died before backend saw it (record pending only).
+        rec = {"id": "x", "operation_id": "op-nf-001", "state": "pending",
+               "fingerprint": orbital._acp_fingerprint(self.clean()),
+               "dedupe": None, "attempts": 1, "action": "steer",
+               "session_id": "s1", "request_id": None, "action_hash": None}
+        json.dump([rec], open(orbital.ACP_ACTIONS, "w"))
+        be = FakeAcpBackend()
+        code, body = orbital.acp_dispatch(self.clean(), "op-nf-001", be.post, be.status)
+        self.assertEqual((code, body["state"]), (200, "confirmed"))
+        self.assertEqual([p["operation_id"] for p in be.posts], ["op-nf-001"])
+    def test_reconcile_split_all_actions_no_projection(self):
+        # Stored unknown ops reconcile by identity+fingerprint alone for
+        # every mutating action; no status -> stays unknown, never sends.
+        for i, action in enumerate(("steer", "interrupt", "cancel",
+                                    "approve", "deny")):
+            be = FakeAcpBackend("accept_then_timeout")
+            op = f"op-rec-{i:04d}"
+            clean = self.clean(action)
+            if action in ("approve", "deny"):
+                clean["request_id"] = f"r{i}"
+            orbital.acp_dispatch(clean, op, be.post, be.status)
+            shape, err = orbital.validate_acp_action_shape(
+                dict(clean, operation_id=op))
+            self.assertIsNone(err)
+            code, body = orbital.acp_reconcile(shape, op, be.status)
+            self.assertEqual((code, body["state"]), (200, "confirmed"), action)
+            self.assertEqual(len(be.posts), 1, action)
+        be = FakeAcpBackend("accept_then_timeout")
+        orbital.acp_dispatch(self.clean(), "op-rec-nostatus", be.post, be.status)
+        code, body = orbital.acp_reconcile(self.clean(), "op-rec-nostatus", None)
+        self.assertEqual((code, body["state"]), (202, "unknown"))
+        self.assertIsNone(orbital.acp_reconcile(self.clean(), "op-absent-1", be.status))
+    def test_corrupt_store_fails_closed_no_send(self):
+        open(orbital.ACP_ACTIONS, "w").write("{corrupt")
+        be = FakeAcpBackend()
+        code, _ = orbital.acp_dispatch(self.clean(), "op-c0001", be.post, be.status)
+        self.assertEqual(code, 500); self.assertEqual(be.posts, [])
+
+class AcpReconcileHttp(unittest.TestCase):
+    """Dot R2 P2: retry/reconcile must not go through current-projection
+    pending-permission validation. Accepted approval + proxy timeout +
+    projection drops the permission -> same-identity retry must resolve
+    via authoritative status, zero second dispatch."""
+    def setUp(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.tmp = tempfile.mkdtemp()
+        self.old = (orbital.ACP, orbital.ACP_ACTIONS)
+        orbital.ACP = os.path.join(self.tmp, "acp.json")
+        orbital.ACP_ACTIONS = os.path.join(self.tmp, "acp_actions.json")
+        self.posts = []; self.applied = {}
+        outer = self
+        class Backend(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                n = int(self.headers["Content-Length"])
+                payload = json.loads(self.rfile.read(n))
+                outer.posts.append(payload)
+                outer.applied.setdefault(payload["operation_id"], payload["action"])
+                self.connection.close()  # accept, then response lost
+            def do_GET(self):
+                from urllib.parse import urlparse, parse_qs
+                op = parse_qs(urlparse(self.path).query)["operation_id"][0]
+                body = json.dumps({"state": "confirmed" if op in outer.applied
+                                   else "not_found"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+        self.backend = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+        threading.Thread(target=self.backend.serve_forever, daemon=True).start()
+        bport = self.backend.server_address[1]
+        self.env_old = {k: os.environ.get(k) for k in (
+            "ORBITAL_ACP_BACKEND_URL", "ORBITAL_ACP_STATUS_URL",
+            "ORBITAL_ACP_SEND_TOKEN", "ORBITAL_ACP_TOKEN")}
+        os.environ["ORBITAL_ACP_BACKEND_URL"] = f"http://127.0.0.1:{bport}/action"
+        os.environ["ORBITAL_ACP_STATUS_URL"] = f"http://127.0.0.1:{bport}/status"
+        os.environ["ORBITAL_ACP_SEND_TOKEN"] = "send-test"
+        os.environ["ORBITAL_ACP_TOKEN"] = "backend-test"
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), orbital.H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.port = self.srv.server_address[1]
+    def tearDown(self):
+        self.srv.shutdown(); self.backend.shutdown()
+        orbital.ACP, orbital.ACP_ACTIONS = self.old
+        for k, v in self.env_old.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+    def act(self, body, headers=None):
+        import urllib.request, urllib.error
+        h = {"Content-Type": "application/json", "X-Orbital-Operator": "op-test",
+             "X-Orbital-Acp-Send": "send-test", **(headers or {})}
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/acp/action",
+                                   method="POST", data=json.dumps(body).encode(),
+                                   headers=h)
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+    def test_retry_after_permission_removed_reconciles_no_second_dispatch(self):
+        snap = good_acp()
+        exp = snap["sessions"][0]["pending_permissions"][0]["expires_at"]
+        json.dump(snap, open(orbital.ACP, "w"))
+        body = {"session_id": "s1", "action": "approve", "request_id": "r1",
+                "action_hash": "b" * 64, "expires_at": exp,
+                "operation_id": "op-retry-1"}
+        code, resp = self.act(body)
+        self.assertEqual((code, resp["state"]), (202, "unknown"))  # accept+timeout
+        self.assertEqual(len(self.posts), 1)
+        # Projection now drops the pending permission (it was decided).
+        snap["sessions"][0]["pending_permissions"] = []
+        snap["collected_at"] = int(time.time()) - 3600  # even stale snapshot
+        json.dump(snap, open(orbital.ACP, "w"))
+        code, resp = self.act(body)  # same identity retry
+        self.assertEqual((code, resp["state"]), (200, "confirmed"))
+        self.assertEqual(len(self.posts), 1)  # zero second dispatch
+        # Unauthenticated reconcile is still refused (auth before status).
+        code, _ = self.act(body, {"X-Orbital-Acp-Send": "wrong"})
+        self.assertEqual(code, 403)
+        # Identity conflict still 409 even with permission gone.
+        code, _ = self.act(dict(body, action="deny"))
+        self.assertEqual(code, 409)
+        self.assertEqual(len(self.posts), 1)
+    def test_reload_unknown_entry_visible_status_only_reconcile(self):
+        # Dot R3 P2: accepted-then-timeout + refresh removes the
+        # permission card; the durable unknown entry must stay visible
+        # with an authenticated status-only control, no new dispatch.
+        import urllib.request, urllib.error
+        snap = good_acp()
+        exp = snap["sessions"][0]["pending_permissions"][0]["expires_at"]
+        json.dump(snap, open(orbital.ACP, "w"))
+        body = {"session_id": "s1", "action": "approve", "request_id": "r1",
+                "action_hash": "b" * 64, "expires_at": exp,
+                "operation_id": "op-reload-1"}
+        code, resp = self.act(body)
+        self.assertEqual((code, resp["state"]), (202, "unknown"))
+        self.assertEqual(len(self.posts), 1)
+        snap["sessions"][0]["pending_permissions"] = []  # card removed
+        snap["collected_at"] = int(time.time())
+        json.dump(snap, open(orbital.ACP, "w"))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/acp",
+            headers={"X-Orbital-Operator": "op-test"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            proj = json.loads(resp.read())
+        ops = proj["operations"]
+        self.assertEqual([(o["operation_id"], o["state"], o["action"])
+                          for o in ops],
+                         [("op-reload-1", "unknown", "approve")])
+        blob = json.dumps(proj)
+        for secret in ("send-test", "backend-test", "secret-never-projected",
+                       "b" * 64):
+            self.assertNotIn(secret, blob)
+        self.assertIn("data-reconcile", orbital.HTML)
+        def reconcile(payload, headers=None):
+            h = {"Content-Type": "application/json",
+                 "X-Orbital-Operator": "op-test",
+                 "X-Orbital-Acp-Send": "send-test", **(headers or {})}
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/acp/reconcile",
+                method="POST", data=json.dumps(payload).encode(), headers=h)
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read() or b"{}")
+        # Extra client-supplied identity fields are refused: stored
+        # operation identity is the only source of truth.
+        code, _ = reconcile({"operation_id": "op-reload-1",
+                             "action": "deny", "text": "x"})
+        self.assertEqual(code, 400)
+        code, _ = reconcile({"operation_id": "op-reload-1"},
+                            {"X-Orbital-Acp-Send": "wrong"})
+        self.assertEqual(code, 403)
+        code, resp = reconcile({"operation_id": "op-reload-1"})
+        self.assertEqual((code, resp["state"]), (200, "confirmed"))
+        self.assertEqual(len(self.posts), 1)  # no new dispatch
+        # Confirmed entry leaves the pending/unknown list.
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(json.loads(resp.read())["operations"], [])
+    def test_not_found_redispatch_revalidates_current_permission(self):
+        snap = good_acp()
+        exp = snap["sessions"][0]["pending_permissions"][0]["expires_at"]
+        json.dump(snap, open(orbital.ACP, "w"))
+        clean = {"session_id": "s1", "action": "approve", "request_id": "r1",
+                 "action_hash": "b" * 64, "expires_at": exp}
+        # Stored pending op the backend never saw (status -> not_found).
+        rec = {"id": "x", "operation_id": "op-nf-http", "state": "unknown",
+               "fingerprint": orbital._acp_fingerprint(clean),
+               "dedupe": None, "attempts": 1, "action": "approve",
+               "session_id": "s1", "request_id": "r1", "action_hash": "b" * 64}
+        json.dump([rec], open(orbital.ACP_ACTIONS, "w"))
+        # Permission removed: re-dispatch is a NEW mutation, must revalidate
+        # current projection and refuse, sending nothing.
+        snap["sessions"][0]["pending_permissions"] = []
+        snap["collected_at"] = int(time.time())
+        json.dump(snap, open(orbital.ACP, "w"))
+        code, resp = self.act(dict(clean, operation_id="op-nf-http"))
+        self.assertEqual(code, 409)
+        self.assertEqual(self.posts, [])
+
+    def test_render_unknown_independent_session_absent_stale(self):
+        # Dot R4 P2: actual renderAcp with session absent + STALE
+        # projection: durable unknown still rendered, reconcile enabled
+        # (auth/backend gate, not freshness), zero dispatch on render.
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        esc = html[html.index("const esc="):html.index("const stHtml=")]
+        fn = html[html.index("let acpCache"):html.index("async function acpReconcile")]
+        script = esc + """
+const els={};const mk=()=>({textContent:'',innerHTML:'',disabled:false,value:'',dataset:{}});
+const $=id=>els[id]||(els[id]=mk());
+let dispatch=0;const acpAction=()=>dispatch++;const acpReconcile=()=>dispatch++;
+global.document={querySelectorAll:()=>[]};
+""" + fn + """
+acpCache={state:'STALE',backend_configured:true,sessions:[],
+ operations:[{operation_id:'op-absent-1',state:'unknown',action:'approve',
+              session_id:'gone',request_id:'r9'}]};
+renderAcp();
+console.log(JSON.stringify({perms:els.acpPerms.innerHTML,
+ tokenDisabled:els.acpSendToken.disabled,dispatch}));"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertIn('data-reconcile="op-absent-1"', out["perms"])
+        self.assertIn("Session gone", out["perms"])
+        self.assertNotIn("disabled", out["perms"].split("data-reconcile")[1])
+        self.assertFalse(out["tokenDisabled"])
+        self.assertEqual(out["dispatch"], 0)
+
+    def test_reconcile_rejected_render_explicit_refresh(self):
+        # Dot R5 P3: rejected reconcile response renders explicitly and
+        # refreshes (removing the cached unknown op), no new dispatch.
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        fn = html[html.index("async function acpReconcile"):
+                  html.index("async function loadAcp")]
+        script = """
+const els={acpSendToken:{value:'tok'},acpNote:{textContent:''}};
+const $=id=>els[id];
+let loads=0;const loadAcp=()=>loads++;
+const authFetch=async()=>({status:502,json:async()=>({state:'rejected'})});
+""" + fn + """
+(async()=>{await acpReconcile('op-rej-1');
+console.log(JSON.stringify({note:els.acpNote.textContent,loads}))})();"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertIn("rejected", out["note"])
+        self.assertIn("tidak diterapkan", out["note"])
+        self.assertEqual(out["loads"], 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

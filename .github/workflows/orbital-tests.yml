@@ -1,12 +1,12 @@
 name: Orbital tests
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feat/orbital-oracle-ui]
     paths:
       - 'orbital/**'
       - '.github/workflows/orbital-tests.yml'
   push:
-    branches: [main]
+    branches: [main, feat/orbital-oracle-ui]
     paths:
       - 'orbital/**'
       - '.github/workflows/orbital-tests.yml'
