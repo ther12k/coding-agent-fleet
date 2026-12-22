@@ -5,6 +5,11 @@ Order (Neon verdict): Slice0 contract/UI shell, Slice1 Hub proof one Pi
 laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
 >=95, max 5 turns.
 
+Operator configuration and the live proof checklist:
+[`EXECUTOR-SETUP.md`](EXECUTOR-SETUP.md). "Recovery" in this
+contract means operator reconciliation of retained ops — never
+automatic retry, never hub-restart recovery.
+
 ## Invariants (never cut)
 - **Authz**: hub commands require the operator token (same
   `X-Orbital-Operator` as monitor APIs). No anonymous executor path.
