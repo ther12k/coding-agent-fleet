@@ -559,6 +559,77 @@ class HubSingleton(unittest.TestCase):
                 orbital._hub.db.close()
             orbital.BASE, orbital._hub = old_base, old_hub
 
+class HubReconcileRoute(unittest.TestCase):
+    """Operator reconcile route on the SAME hub singleton."""
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.old = (orbital.BASE, orbital._hub, orbital.EXECUTOR_ON)
+        orbital.BASE, orbital._hub, orbital.EXECUTOR_ON = cls.tmp, None, True
+        h = orbital.hub()
+        with h.lock:
+            h.db.execute("INSERT INTO reconciliations VALUES(?,?,?,?,?,?,?)",
+                         ("op-route-1", "node1", "s1", 1, "send",
+                          "completed_uncommitted", time.time()))
+            h.db.commit()
+        from http.server import ThreadingHTTPServer
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), orbital.H)
+        cls.port = cls.srv.server_address[1]
+        import threading
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        if orbital._hub is not None:
+            orbital._hub.db.close()
+        orbital.BASE, orbital._hub, orbital.EXECUTOR_ON = cls.old
+    def req(self, method, path, body=None, headers=None):
+        import urllib.request, urllib.error
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+    def test_list_resolve_auth_off_and_strict_body(self):
+        op = {"X-Orbital-Operator": "op-test"}
+        self.assertEqual(self.req("GET", "/api/hub/reconciliations")[0], 401)
+        self.assertEqual(self.req("POST", "/api/hub/reconcile",
+            {"op_id": "op-route-1", "resolution": "applied"})[0], 401)
+        code, body = self.req("GET", "/api/hub/reconciliations", headers=op)
+        self.assertEqual(code, 200)
+        self.assertEqual([r["op_id"] for r in body["reconciliations"]],
+                         ["op-route-1"])
+        # Strict body: extra keys / non-bool attestation / bad resolution.
+        for bad in ({"op_id": "op-route-1", "resolution": "applied", "x": 1},
+                    {"op_id": "op-route-1", "resolution": "applied",
+                     "confirm_terminated": "true"},
+                    {"op_id": "op-route-1", "resolution": "retry"},
+                    {"op_id": "", "resolution": "applied"}):
+            self.assertEqual(
+                self.req("POST", "/api/hub/reconcile", bad, op)[0], 400, bad)
+        self.assertEqual(self.req("POST", "/api/hub/reconcile",
+            {"op_id": "nope", "resolution": "applied"}, op)[0], 404)
+        code, body = self.req("POST", "/api/hub/reconcile",
+            {"op_id": "op-route-1", "resolution": "applied"}, op)
+        self.assertEqual((code, body["resolution"]), (200, "applied"))
+        code, body = self.req("GET", "/api/hub/reconciliations", headers=op)
+        self.assertEqual(body["reconciliations"], [])
+        # Executor OFF: auth still first, then 503 (no hub touched).
+        orbital.EXECUTOR_ON = False
+        try:
+            self.assertEqual(
+                self.req("GET", "/api/hub/reconciliations")[0], 401)
+            self.assertEqual(self.req(
+                "GET", "/api/hub/reconciliations", headers=op)[0], 503)
+            self.assertEqual(self.req("POST", "/api/hub/reconcile",
+                {"op_id": "x", "resolution": "applied"}, op)[0], 503)
+        finally:
+            orbital.EXECUTOR_ON = True
+
 def good_acp(**kw):
     now = int(time.time())
     d = {"collected_at": now, "sessions": [{

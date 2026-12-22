@@ -1179,6 +1179,17 @@ class H(BaseHTTPRequestHandler):
             self.sendb(200, json.dumps({"ok": True, "executor": EXECUTOR_STATE}))
         elif self.path == "/":
             self.sendb(200, HTML, "text/html; charset=utf-8")
+        elif self.path == "/api/hub/reconciliations":
+            if not self._operator():
+                return self.sendb(401, '{"error":"operator auth required"}')
+            if not EXECUTOR_ON:
+                return self.sendb(503, '{"error":"executor OFF"}')
+            from hub import HubError
+            try:
+                self.sendb(200, json.dumps(
+                    {"reconciliations": hub().reconciliations()}))
+            except HubError as e:
+                self.sendb(e.code, json.dumps({"error": e.msg}))
         elif self.path.startswith("/api/hub/node/"):
             if not self._operator():
                 return self.sendb(401, '{"error":"operator auth required"}')
@@ -1202,7 +1213,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/hook":
             if not _authed((self.headers.get("Authorization") or "").removeprefix("Bearer "), HOOK_TOKEN):
                 return self.sendb(401, '{"error":"unauthorized"}')
-        elif self.path in ("/api/decision", "/api/mailbox/compose", "/api/hub/lease", "/api/hub/heartbeat", "/api/hub/command", "/api/acp/action", "/api/acp/reconcile"):
+        elif self.path in ("/api/decision", "/api/mailbox/compose", "/api/hub/lease", "/api/hub/heartbeat", "/api/hub/command", "/api/hub/reconcile", "/api/acp/action", "/api/acp/reconcile"):
             if not self._operator():
                 return self.sendb(401, '{"error":"operator auth required"}')
         else:
@@ -1275,6 +1286,22 @@ class H(BaseHTTPRequestHandler):
                 h = hub()
                 if self.path == "/api/hub/lease":
                     out = h.lease(d.get("node_id"), d.get("holder") or OPERATOR_ID)
+                elif self.path == "/api/hub/reconcile":
+                    # Same hub singleton as lease/command: never a second
+                    # Hub on the live store. Strict body: identity and
+                    # resolution only; confirm_terminated must be a
+                    # literal JSON bool (Hub counts only True).
+                    if not isinstance(d, dict) or not set(d) <= {
+                            "op_id", "resolution", "confirm_terminated"} \
+                       or not isinstance(d.get("op_id"), str) \
+                       or not 1 <= len(d["op_id"]) <= 128 \
+                       or d.get("resolution") not in ("applied", "discarded") \
+                       or ("confirm_terminated" in d and
+                           type(d["confirm_terminated"]) is not bool):
+                        return self.sendb(400, '{"error":"bad reconcile"}')
+                    out = h.reconcile(OPERATOR_ID, d["op_id"],
+                                      d["resolution"],
+                                      d.get("confirm_terminated", False))
                 elif self.path == "/api/hub/heartbeat":
                     out = h.heartbeat(d.get("node_id"), d.get("holder") or OPERATOR_ID, d.get("lease_epoch"))
                 else:
