@@ -78,7 +78,11 @@ adapter); there is no config to widen it.
 ## "Recovery" means reconcile, not auto-retry
 
 Recovery in this codebase is **operator reconciliation of retained
-ops** (`Hub.reconciliations()` / `Hub.reconcile(...)`), not
+ops** (`Hub.reconciliations()` / `Hub.reconcile(...)`, exposed on
+the same hub singleton as operator-token-gated
+`GET /api/hub/reconciliations` and `POST /api/hub/reconcile`
+with body `{op_id, resolution, confirm_terminated?}`; executor
+OFF returns 503), not
 automatic retry and not hub-restart recovery. A retained op blocks
 retry/takeover until an operator resolves it as `applied`
 (downstream effect confirmed) or `discarded` (confirmed no
@@ -109,15 +113,15 @@ Run against the real hub path, in order; record exact outputs:
    after takeover → fenced, manager never runs.
 6. **Stall negative**: let the heartbeat age past 30s, then send
    → fenced as expired; a late refresh must not revive the epoch.
-7. **Reconcile drill — currently unavailable on this deployment.**
-   `Hub.reconcile()` is an in-process method; the deployed HTTP API
-   exposes only node/lease/heartbeat/command, and
-   `/api/acp/reconcile` is a separate ACP operation surface, not
-   Hub reconciliation. There is no approved same-hub operator
-   route yet, so a retained op cannot be cleared through the
-   documented API. Do not substitute a second Hub instance on the
-   live store or direct DB edits. Until that route exists and this
-   drill passes, node qualification stays HOLD.
+7. **Reconcile drill**: retain an op (adapter outcome-unknown),
+   list it via `GET /api/hub/reconciliations` (operator token),
+   resolve via `POST /api/hub/reconcile`
+   `{op_id, resolution: applied|discarded, confirm_terminated}`
+   on the same hub, confirm the entry clears and retry/takeover
+   unblock. `/api/acp/reconcile` is a separate ACP operation
+   surface, not Hub reconciliation. Do not substitute a second
+   Hub instance on the live store or direct DB edits. Until this
+   drill passes live, node qualification stays HOLD.
 
 Until all seven pass on the target machine, treat the node as
 unproven: monitor-only, executor OFF.
