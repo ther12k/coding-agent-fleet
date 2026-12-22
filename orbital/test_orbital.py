@@ -210,10 +210,10 @@ class Dot82Regression(unittest.TestCase):
         self.assertGreaterEqual(st["cpu_count"], 1)
     def test_collector_structured_reviewer_gates(self):
         pr = {"number": 3, "headRefOid": SHA}
-        gs = collector.reviewer_gates("X", "o/r", pr, {"Dot": 82, "Astra": {"score": 93},
+        gs = collector.reviewer_gates("X", "o/r", pr, {"Dot": 94, "Astra": {"score": 95},
                                                        "Bad": "82/100", "Over": 101})
         self.assertEqual([(g["reviewer"], g["score"], g["status"]) for g in gs],
-                         [("Dot", 82, "pending"), ("Astra", 93, "passed")])
+                         [("Dot", 94, "pending"), ("Astra", 95, "passed")])
         self.assertTrue(all(g["sha"] == SHA for g in gs))
         self.assertEqual(collector.reviewer_gates("X", "o/r", pr, "Dot 82/100"), [])
     def test_ui_approval_bound_to_selected_and_honest_meters(self):
@@ -1017,13 +1017,13 @@ console.log(JSON.stringify({perms:els.acpPerms.innerHTML,
         node = shutil.which("node")
         if not node: self.skipTest("node unavailable")
         html = orbital.HTML
-        fn = html[html.index("async function acpReconcile"):
+        fn = html[html.index("function acpClearPending"):
                   html.index("async function loadAcp")]
         script = """
 const els={acpSendToken:{value:'tok'},acpNote:{textContent:''}};
 const $=id=>els[id];
 let loads=0;const loadAcp=()=>loads++;
-const authFetch=async()=>({status:502,json:async()=>({state:'rejected'})});
+const authFetch=async()=>({status:502,json:async()=>({state:'rejected',operation_id:'op-rej-1'})});
 """ + fn + """
 (async()=>{await acpReconcile('op-rej-1');
 console.log(JSON.stringify({note:els.acpNote.textContent,loads}))})();"""
@@ -1034,6 +1034,74 @@ console.log(JSON.stringify({note:els.acpNote.textContent,loads}))})();"""
         self.assertIn("rejected", out["note"])
         self.assertIn("tidak diterapkan", out["note"])
         self.assertEqual(out["loads"], 1)
+
+    def test_acp_terminal_feedback_states(self):
+        # Dot R1 P2: rejected/confirmed/deduped/unknown separated in UI;
+        # pending ID cleared only on terminal matching operation_id,
+        # preserved on ambiguous transport; status-only confirmed then
+        # identical steer mints a NEW operation_id.
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        fn = html[html.index("function acpClearPending"):
+                  html.index("\n$('acpSendToken').value=sessionStorage")]
+        script = """
+const store={};global.sessionStorage={getItem:k=>store[k]||null,
+ setItem:(k,v)=>store[k]=v};
+const els={acpSendToken:{value:'tok'},acpNote:{textContent:''},
+ acpText:{value:'halo'}};
+const $=id=>els[id];let loads=0;
+const acpSess=()=>({id:'s1',label:'S1'});
+global.confirm=()=>true;
+let queue=[],sent=[];
+const authFetch=async(url,opt)=>{const b=JSON.parse(opt.body);sent.push(b);
+ const q=queue.shift();if(q.throw)throw new Error('timeout');
+ return {status:q.status,ok:q.status<300,
+  json:async()=>({...q.body,operation_id:b.operation_id})}};
+""" + fn + """
+loadAcp=()=>loads++;
+(async()=>{const out={};
+ // rejected: terminal note, ID cleared, retry mints new ID
+ queue=[{status:502,body:{state:'rejected'}}];
+ await acpAction({action:'steer',text:'halo'});
+ out.rejNote=els.acpNote.textContent;out.rejPend=store.orbitalAcpPending;
+ queue=[{status:200,body:{state:'confirmed',deduped:false,id:'a1'}}];
+ await acpAction({action:'steer',text:'halo'});
+ out.retryNewId=sent[1].operation_id!==sent[0].operation_id;
+ out.confNote=els.acpNote.textContent;
+ // timeout: ID preserved, retry reuses same identity
+ queue=[{throw:true}];await acpAction({action:'steer',text:'lagi'});
+ out.timeoutNote=els.acpNote.textContent;
+ queue=[{status:200,body:{state:'confirmed',deduped:true,id:'a2'}}];
+ await acpAction({action:'steer',text:'lagi'});
+ out.timeoutSameId=sent[3].operation_id===sent[2].operation_id;
+ out.dedupNote=els.acpNote.textContent;
+ // status-only confirmed clears, identical steer then mints new ID
+ queue=[{throw:true}];await acpAction({action:'steer',text:'tiga'});
+ const opId=sent[4].operation_id;
+ queue=[{status:200,body:{state:'confirmed',deduped:true}}];
+ await acpReconcile(opId);out.reconNote=els.acpNote.textContent;
+ queue=[{status:200,body:{state:'confirmed',deduped:false,id:'a3'}}];
+ await acpAction({action:'steer',text:'tiga'});
+ out.afterReconNewId=sent[6].operation_id!==opId;
+ console.log(JSON.stringify(out))})();
+"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertIn("rejected, terminal", out["rejNote"])
+        self.assertIn("tidak diterapkan", out["rejNote"])
+        self.assertEqual(json.loads(out["rejPend"]), {})
+        self.assertTrue(out["retryNewId"])
+        self.assertIn("Terkirim", out["confNote"])
+        self.assertIn("pending/unknown", out["timeoutNote"])
+        self.assertTrue(out["timeoutSameId"])
+        self.assertIn("deduped, terminal", out["dedupNote"])
+        self.assertIn("tidak ada aksi baru", out["dedupNote"])
+        self.assertIn("terminal", out["reconNote"])
+        self.assertTrue(out["afterReconNewId"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

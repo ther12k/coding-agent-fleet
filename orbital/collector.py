@@ -82,8 +82,8 @@ def reviewer_gates(name, repo, pr, sc):
         if not (isinstance(score, int) and not isinstance(score, bool) and 0 <= score <= 100):
             continue
         out.append({"name": f"{name} #{pr['number']} {reviewer}",
-                    "status": "passed" if score >= 90 else "pending",
-                    "note": f"{reviewer} review terikat head {pr['headRefOid'][:7]} · gate ≥90",
+                    "status": "passed" if score >= 95 else "pending",
+                    "note": f"{reviewer} review terikat head {pr['headRefOid'][:7]} · gate ≥95",
                     "repo": repo, "pr": pr["number"], "sha": pr["headRefOid"],
                     "reviewer": reviewer, "score": score})
     return out
@@ -212,7 +212,7 @@ def main():
             if approval is None:
                 approval = {"repo": repo, "pr": pr["number"], "branch": pr["headRefName"], "sha": pr["headRefOid"],
                             "additions": pr["additions"], "deletions": pr["deletions"], "action": "MERGE-GATE",
-                            "note": f"PR #{pr['number']} {pr['title']} · {ci} · record-only, gate Dot ≥90 + Rizky tetap berlaku"}
+                            "note": f"PR #{pr['number']} {pr['title']} · {ci} · record-only, gate Dot ≥95 + Rizky tetap berlaku"}
     if approval is None:
         approval = None  # tidak ada PR = tidak ada approval menunggu
         transcript.append("Tidak ada PR terbuka di repo terpantau saat collect terakhir.")

@@ -1078,12 +1078,15 @@ if(ops.length)$('acpPerms').innerHTML+=ops.map(o=>`<div class="approval"><div cl
 <div class="kv"><span>Operation</span><b>${esc(o.operation_id.slice(0,8))}…</b></div>
 <div class="actions"><button data-reconcile="${esc(o.operation_id)}" ${a.backend_configured?'':'disabled'}>Cek status (reconcile)</button></div></div>`).join('');
 document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>acpReconcile(b.dataset.reconcile))}
+function acpClearPending(operation_id){let pend={};try{pend=JSON.parse(sessionStorage.getItem('orbitalAcpPending')||'{}')}catch(e){pend={}}
+let changed=false;for(const k of Object.keys(pend))if(pend[k]===operation_id){delete pend[k];changed=true}
+if(changed)sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend));return changed}
 async function acpReconcile(operation_id){const tok=$('acpSendToken').value.trim();
 if(!tok){$('acpNote').textContent='× ACP send token terpisah wajib diisi — operator token saja tidak cukup.';return}
 try{const r=await authFetch('/api/acp/reconcile',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Acp-Send':tok},body:JSON.stringify({operation_id})});
 const d=await r.json();
-if(d.state==='confirmed'){$('acpNote').textContent='✓ Terkonfirmasi backend — tidak ada aksi baru dikirim.';loadAcp();return}
-if(d.state==='rejected'){$('acpNote').textContent='× Ditolak backend (rejected) — aksi tidak diterapkan, tidak ada aksi baru dikirim.';loadAcp();return}
+if(d.state==='confirmed'&&d.operation_id===operation_id){acpClearPending(operation_id);$('acpNote').textContent='✓ Terkonfirmasi backend (terminal) — tidak ada aksi baru dikirim.';loadAcp();return}
+if(d.state==='rejected'&&d.operation_id===operation_id){acpClearPending(operation_id);$('acpNote').textContent='× Ditolak backend (rejected, terminal) — aksi tidak diterapkan, tidak ada aksi baru dikirim.';loadAcp();return}
 if(r.status===202||d.state==='unknown'||d.state==='pending'){$('acpNote').textContent='◷ Masih pending/unknown — cek status lagi nanti, jangan kirim aksi baru.';return}
 throw new Error(d.error||('HTTP '+r.status))}
 catch(e){$('acpNote').textContent='◷ Cek status belum pasti ('+e.message+') — operasi tetap tersimpan, coba lagi.'}}
@@ -1105,9 +1108,12 @@ try{const r=await authFetch('/api/acp/action',{method:'POST',headers:{'Content-T
 const d=await r.json();
 if(r.status===202||d.state==='unknown'||d.state==='pending'){
 $('acpNote').textContent='◷ pending/unknown: '+body.action+' mungkin sudah jalan di backend — jangan kirim aksi baru; klik aksi yang sama untuk reconcile dengan operation_id yang sama ('+body.operation_id.slice(0,8)+'…).';return}
-delete pend[pendKey];sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend));
-if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
-$('acpNote').textContent='Terkirim ke backend ACP: '+body.action+' · audit '+(d.id||'ok');if(body.action==='steer')$('acpText').value='';loadAcp()}
+if(d.state==='rejected'&&d.operation_id===body.operation_id){acpClearPending(body.operation_id);
+$('acpNote').textContent='× Ditolak backend (rejected, terminal): '+body.action+' tidak diterapkan — klik lagi adalah operasi baru.';loadAcp();return}
+if(d.state==='confirmed'&&d.operation_id===body.operation_id){acpClearPending(body.operation_id);
+$('acpNote').textContent=d.deduped?'✓ Sudah terkonfirmasi sebelumnya (deduped, terminal) — tidak ada aksi baru dikirim.':'Terkirim ke backend ACP: '+body.action+' · audit '+(d.id||'ok');
+if(body.action==='steer')$('acpText').value='';loadAcp();return}
+throw new Error(d.error||('HTTP '+r.status+' state '+(d.state||'?')))}
 catch(e){$('acpNote').textContent='◷ pending/unknown: hasil '+body.action+' belum pasti ('+e.message+') — klik aksi yang sama untuk reconcile, operation_id sama dipakai ulang.'}}
 $('acpSendToken').value=sessionStorage.getItem('orbitalAcpSend')||'';
 $('acpSendToken').onchange=e=>sessionStorage.setItem('orbitalAcpSend',e.target.value);
