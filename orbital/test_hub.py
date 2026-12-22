@@ -661,7 +661,7 @@ class HubTest(unittest.TestCase):
                 "CREATE TRIGGER fail_sessions BEFORE INSERT ON sessions"
                 " BEGIN SELECT RAISE(ABORT,'synthetic'); END")
             hub.db.execute(
-                "CREATE TRIGGER fail_relabel BEFORE INSERT ON"
+                "CREATE TRIGGER fail_relabel BEFORE UPDATE ON"
                 " reconciliations WHEN NEW.disposition="
                 "'completed_uncommitted'"
                 " BEGIN SELECT RAISE(ABORT,'synthetic'); END")
@@ -886,6 +886,25 @@ class HubTest(unittest.TestCase):
     def test_wal_mode(self):
         mode = self.hub.db.execute("PRAGMA journal_mode").fetchone()[0]
         self.assertEqual(mode.lower(), "wal")
+
+    def test_astra_p1_stale_finalizer_no_resurrect(self):
+        # Resolved op must not be recreated by update-only relabel.
+        with self.hub.lock, self.hub.db:
+            ok = self.hub._record_recon("gone-op", "pi-laptop", "s1",
+                                         1, "start",
+                                         "completed_uncommitted")
+        self.assertFalse(ok)
+        self.assertEqual(self.hub.reconciliations(), [])
+
+    def test_astra_p2_session_required_and_actor_validated(self):
+        with self.assertRaises(HubError) as e:
+            self.hub.command("h", "stop", "pi-laptop", 1)
+        self.assertEqual(e.exception.code, 400)
+        with self.assertRaises(HubError) as e:
+            self.hub.command(None, "start", "pi-laptop", 1, "s9")
+        self.assertEqual(e.exception.code, 400)
+        self.assertEqual(self.adapter.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

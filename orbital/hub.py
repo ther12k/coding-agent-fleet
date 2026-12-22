@@ -301,6 +301,9 @@ class Hub:
 
     def command(self, actor, action, node_id, epoch, session_id=None,
                 text=None):
+        if not isinstance(actor, str) or not actor.strip():
+            self._reject("invalid-actor", action, node_id, session_id,
+                         epoch, 400, "bad actor")
         if not isinstance(action, str) or action not in ACTIONS:
             self._reject(actor, action, node_id, session_id, epoch,
                          400, "bad action")
@@ -315,6 +318,9 @@ class Hub:
         if type(epoch) is not int or not (1 <= epoch < 2**63):
             self._reject(actor, action, node_id, session_id, epoch,
                          400, "bad lease_epoch")
+        if action != "start" and session_id is None:
+            self._reject(actor, action, node_id, session_id, epoch,
+                         400, "session_id required for non-start action")
         if action == "send" and not (text and isinstance(text, str)):
             self._reject(actor, action, node_id, session_id, epoch,
                          400, "send requires text")
@@ -393,14 +399,24 @@ class Hub:
         # success commit, an explicit pre-effect rejection, or
         # reconcile(applied|discarded).
         self._record_recon(op_id, node_id, sid, epoch, action,
-                           "in_progress")
+                           "in_progress", create=True)
         return op_id
 
-    def _record_recon(self, op_id, node_id, sid, epoch, action, disp):
-        """Caller holds lock; durable op identity + disposition."""
-        self.db.execute(
-            "INSERT OR REPLACE INTO reconciliations VALUES(?,?,?,?,?,?,?)",
-            (op_id, node_id, sid, epoch, action, disp, self.now()))
+    def _record_recon(self, op_id, node_id, sid, epoch, action, disp,
+                      create=False):
+        """Caller holds lock; durable op identity + disposition.
+        Finalization is update-only: a missing/already-resolved op
+        must never be resurrected by a stale finalizer (Astra P1)."""
+        if create:
+            self.db.execute(
+                "INSERT INTO reconciliations VALUES(?,?,?,?,?,?,?)",
+                (op_id, node_id, sid, epoch, action, disp, self.now()))
+            return True
+        cur = self.db.execute(
+            "UPDATE reconciliations SET disposition=?, created_at=?"
+            " WHERE op_id=? AND disposition='in_progress'",
+            (disp, self.now(), op_id))
+        return cur.rowcount == 1
 
     def reconciliations(self):
         with self.lock:
@@ -414,6 +430,8 @@ class Hub:
         'discarded': confirmed no effect / superseded, drop it.
         Either way the drain marker + reconciliation entry clear and
         retry/takeover unblock. Audited; unknown op_id is 404."""
+        if not isinstance(actor, str) or not actor.strip():
+            raise HubError(400, "bad actor")
         if resolution not in ("applied", "discarded"):
             raise HubError(400, "resolution must be applied|discarded")
         with self.lock:
@@ -605,6 +623,19 @@ class Hub:
                 # the wait (expiry alone discards the result).
                 try:
                     self.db.execute("BEGIN IMMEDIATE")
+                    owned = self.db.execute(
+                        "SELECT COUNT(*) FROM reconciliations"
+                        " WHERE op_id=? AND disposition='in_progress'",
+                        (flight_id,)).fetchone()[0]
+                    if not owned:
+                        # Already reconciled by another hub: stale
+                        # finalizer must not recreate records or
+                        # overwrite newer session state.
+                        self.db.rollback()
+                        retain = False
+                        raise HubError(
+                            409, "operation already reconciled; "
+                            "stale finalizer fenced")
                     row = self._node(node_id)
                     if row is None or row["lease_epoch"] != epoch:
                         # Adapter confirmed success downstream but the
