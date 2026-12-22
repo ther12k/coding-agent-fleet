@@ -788,6 +788,24 @@ class AcpOperationIdentity(unittest.TestCase):
         self.assertEqual((code, body["state"]), (200, "confirmed"))
         self.assertEqual(body["operation_id"], "op-alias-c")
         self.assertEqual(body["requested_operation_id"], "op-alias-d")
+    def test_alias_not_found_redispatch_keeps_requested_id(self):
+        # Astra R4 P3: stored A unknown, backend not_found, handler
+        # redispatches stored A for caller B; receipt requested=B.
+        rec = {"id": "x", "operation_id": "op-alias-e", "state": "unknown",
+               "fingerprint": orbital._acp_fingerprint(self.clean("approve")),
+               "dedupe": orbital._acp_dedupe(self.clean("approve")),
+               "attempts": 1, "action": "approve",
+               "session_id": "s1", "request_id": "req-1",
+               "action_hash": "hash-1"}
+        json.dump([rec], open(orbital.ACP_ACTIONS, "w"))
+        be = FakeAcpBackend()
+        code, body = orbital.acp_dispatch(
+            self.clean("approve"), "op-alias-e", be.post, be.status,
+            requested_id="op-alias-f")
+        self.assertEqual((code, body["state"]), (200, "confirmed"))
+        self.assertEqual(body["operation_id"], "op-alias-e")
+        self.assertEqual(body["requested_operation_id"], "op-alias-f")
+        self.assertEqual([p["operation_id"] for p in be.posts], ["op-alias-e"])
     def test_rejected_and_5xx_semantics(self):
         be = FakeAcpBackend("reject")
         code, body = orbital.acp_dispatch(self.clean("cancel"), "op-r0001", be.post, be.status)

@@ -681,7 +681,8 @@ def acp_reconcile(clean, operation_id, status_fn=None, now=None):
         return 0, {"redispatch": True, "operation_id": rec["operation_id"]}
     rec["state"] = "unknown"
     return 202, _acp_resp(rec, deduped=True, requested=operation_id)
-def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
+def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None,
+                 requested_id=None):
     """One durable operation identity across attempts for every mutating
     ACP action (steer/interrupt/cancel/approve/deny).
 
@@ -713,14 +714,14 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
                 if prior.get("action") != clean["action"]:
                     return 409, {"error": "permission already decided differently"}
                 code = 200 if prior["state"] == "confirmed" else 202
-                return code, _acp_resp(prior, deduped=True, requested=operation_id)
+                return code, _acp_resp(prior, deduped=True, requested=requested_id or operation_id)
     else:
         dedupe = rec.get("dedupe") if rec else None
     if rec is not None:
         if rec["state"] == "confirmed":
-            return 200, _acp_resp(rec, deduped=True, requested=operation_id)
+            return 200, _acp_resp(rec, deduped=True, requested=requested_id or operation_id)
         if rec["state"] == "rejected":
-            return 502, _acp_resp(rec, deduped=True, requested=operation_id)
+            return 502, _acp_resp(rec, deduped=True, requested=requested_id or operation_id)
         # pending/unknown: reconcile, never blindly re-send.
         state = None
         if status_fn is not None:
@@ -730,10 +731,10 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
             rec["state"] = state; rec["updated_at"] = now
             try: _acp_ops_save(ops)
             except Exception: pass  # retry reconciles again; state is backend truth
-            return (200 if state == "confirmed" else 502), _acp_resp(rec, deduped=True, requested=operation_id)
+            return (200 if state == "confirmed" else 502), _acp_resp(rec, deduped=True, requested=requested_id or operation_id)
         if state != "not_found":
             rec["state"] = "unknown"
-            return 202, _acp_resp(rec, deduped=True, requested=operation_id)
+            return 202, _acp_resp(rec, deduped=True, requested=requested_id or operation_id)
         # Backend authoritatively has no such operation: safe to send
         # under the SAME durable identity below.
     else:
@@ -761,7 +762,7 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
         rec["state"] = "unknown"; rec["updated_at"] = int(time.time())
         try: _acp_ops_save(ops)
         except Exception: pass
-        return 202, _acp_resp(rec, requested=operation_id)
+        return 202, _acp_resp(rec, requested=requested_id or operation_id)
     if 200 <= code < 300:
         rec["state"] = "confirmed"; rec["updated_at"] = int(time.time())
         try:
@@ -770,17 +771,17 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
             # Backend applied it; local record stays pending on disk, so
             # report unknown and let a same-identity retry reconcile.
             rec["state"] = "unknown"
-            return 202, _acp_resp(rec, requested=operation_id)
-        return 200, _acp_resp(rec, requested=operation_id)
+            return 202, _acp_resp(rec, requested=requested_id or operation_id)
+        return 200, _acp_resp(rec, requested=requested_id or operation_id)
     if code >= 500:
         rec["state"] = "unknown"; rec["updated_at"] = int(time.time())
         try: _acp_ops_save(ops)
         except Exception: pass
-        return 202, _acp_resp(rec, requested=operation_id)
+        return 202, _acp_resp(rec, requested=requested_id or operation_id)
     rec["state"] = "rejected"; rec["updated_at"] = int(time.time())
     try: _acp_ops_save(ops)
     except Exception: pass
-    return 502, _acp_resp(rec, requested=operation_id)
+    return 502, _acp_resp(rec, requested=requested_id or operation_id)
 
 HTML = r"""<!doctype html><html lang="id" data-theme="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>ORBITAL Console — Oracle</title>
@@ -1457,7 +1458,8 @@ class H(BaseHTTPRequestHandler):
                 # the retry's id when deduped by permission identity).
                 op_id = rec[1]["operation_id"] if rec is not None \
                     else d.get("operation_id")
-                code, body = acp_dispatch(clean, op_id, _post, _status)
+                code, body = acp_dispatch(clean, op_id, _post, _status,
+                                          requested_id=d.get("operation_id"))
                 return self.sendb(code, json.dumps(body))
         if self.path == "/api/decision":  # record-only, never executes
             try:
