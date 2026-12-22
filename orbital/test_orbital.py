@@ -767,6 +767,27 @@ class AcpOperationIdentity(unittest.TestCase):
         code, _ = orbital.acp_dispatch(self.clean("deny"), "op-d0001", be.post, None)
         self.assertEqual(code, 409)
         self.assertEqual(len(be.posts), 1)
+    def test_dedupe_alias_receipt_correlates_requested_id(self):
+        # Dot R3 P3: stored op A dedupes requested op B; receipt must
+        # carry requested_operation_id=B so UI clears B, not retain it.
+        be = FakeAcpBackend()
+        orbital.acp_dispatch(self.clean("approve"), "op-alias-a", be.post, be.status)
+        code, body = orbital.acp_dispatch(self.clean("approve"), "op-alias-b", be.post, be.status)
+        self.assertEqual((code, body["state"], body["deduped"]), (200, "confirmed", True))
+        self.assertEqual(body["operation_id"], "op-alias-a")
+        self.assertEqual(body["requested_operation_id"], "op-alias-b")
+        self.assertEqual(len(be.posts), 1)
+        # Reconcile path: unknown A, requested B resolves terminal alias.
+        be2 = FakeAcpBackend("accept_then_timeout")
+        clean2 = dict(self.clean("approve"), request_id="req-alias-2")
+        orbital.acp_dispatch(clean2, "op-alias-c", be2.post, be2.status)
+        shape, err = orbital.validate_acp_action_shape(
+            dict(clean2, operation_id="op-alias-d"))
+        self.assertIsNone(err)
+        code, body = orbital.acp_reconcile(shape, "op-alias-d", be2.status)
+        self.assertEqual((code, body["state"]), (200, "confirmed"))
+        self.assertEqual(body["operation_id"], "op-alias-c")
+        self.assertEqual(body["requested_operation_id"], "op-alias-d")
     def test_rejected_and_5xx_semantics(self):
         be = FakeAcpBackend("reject")
         code, body = orbital.acp_dispatch(self.clean("cancel"), "op-r0001", be.post, be.status)

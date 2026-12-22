@@ -534,9 +534,14 @@ def _acp_fingerprint(clean):
          "text_hash": hashlib.sha256(clean["text"].encode()).hexdigest()
                       if clean.get("text") else None},
         sort_keys=True).encode()).hexdigest()
-def _acp_resp(rec, deduped=False):
+def _acp_resp(rec, deduped=False, requested=None):
+    # requested_operation_id correlates a dedupe-alias receipt (stored
+    # op A) back to the caller's requested op B so the UI can clear B's
+    # pending entry on a terminal alias result instead of retaining it.
     return {"ok": rec["state"] == "confirmed", "id": rec["id"],
-            "operation_id": rec["operation_id"], "action": rec["action"],
+            "operation_id": rec["operation_id"],
+            "requested_operation_id": requested or rec["operation_id"],
+            "action": rec["action"],
             "state": rec["state"], "deduped": deduped}
 def acp_operations():
     """Whitelisted durable pending/unknown operations for the UI.
@@ -660,9 +665,9 @@ def acp_reconcile(clean, operation_id, status_fn=None, now=None):
     if rec is None:
         return None
     if rec["state"] == "confirmed":
-        return 200, _acp_resp(rec, deduped=True)
+        return 200, _acp_resp(rec, deduped=True, requested=operation_id)
     if rec["state"] == "rejected":
-        return 502, _acp_resp(rec, deduped=True)
+        return 502, _acp_resp(rec, deduped=True, requested=operation_id)
     state = None
     if status_fn is not None:
         try: state = status_fn(rec["operation_id"])
@@ -671,11 +676,11 @@ def acp_reconcile(clean, operation_id, status_fn=None, now=None):
         rec["state"] = state; rec["updated_at"] = now
         try: _acp_ops_save(ops)
         except Exception: pass  # retry reconciles again; backend is truth
-        return (200 if state == "confirmed" else 502), _acp_resp(rec, deduped=True)
+        return (200 if state == "confirmed" else 502), _acp_resp(rec, deduped=True, requested=operation_id)
     if state == "not_found":
         return 0, {"redispatch": True, "operation_id": rec["operation_id"]}
     rec["state"] = "unknown"
-    return 202, _acp_resp(rec, deduped=True)
+    return 202, _acp_resp(rec, deduped=True, requested=operation_id)
 def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
     """One durable operation identity across attempts for every mutating
     ACP action (steer/interrupt/cancel/approve/deny).
@@ -708,14 +713,14 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
                 if prior.get("action") != clean["action"]:
                     return 409, {"error": "permission already decided differently"}
                 code = 200 if prior["state"] == "confirmed" else 202
-                return code, _acp_resp(prior, deduped=True)
+                return code, _acp_resp(prior, deduped=True, requested=operation_id)
     else:
         dedupe = rec.get("dedupe") if rec else None
     if rec is not None:
         if rec["state"] == "confirmed":
-            return 200, _acp_resp(rec, deduped=True)
+            return 200, _acp_resp(rec, deduped=True, requested=operation_id)
         if rec["state"] == "rejected":
-            return 502, _acp_resp(rec, deduped=True)
+            return 502, _acp_resp(rec, deduped=True, requested=operation_id)
         # pending/unknown: reconcile, never blindly re-send.
         state = None
         if status_fn is not None:
@@ -725,10 +730,10 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
             rec["state"] = state; rec["updated_at"] = now
             try: _acp_ops_save(ops)
             except Exception: pass  # retry reconciles again; state is backend truth
-            return (200 if state == "confirmed" else 502), _acp_resp(rec, deduped=True)
+            return (200 if state == "confirmed" else 502), _acp_resp(rec, deduped=True, requested=operation_id)
         if state != "not_found":
             rec["state"] = "unknown"
-            return 202, _acp_resp(rec, deduped=True)
+            return 202, _acp_resp(rec, deduped=True, requested=operation_id)
         # Backend authoritatively has no such operation: safe to send
         # under the SAME durable identity below.
     else:
@@ -756,7 +761,7 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
         rec["state"] = "unknown"; rec["updated_at"] = int(time.time())
         try: _acp_ops_save(ops)
         except Exception: pass
-        return 202, _acp_resp(rec)
+        return 202, _acp_resp(rec, requested=operation_id)
     if 200 <= code < 300:
         rec["state"] = "confirmed"; rec["updated_at"] = int(time.time())
         try:
@@ -765,17 +770,17 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None):
             # Backend applied it; local record stays pending on disk, so
             # report unknown and let a same-identity retry reconcile.
             rec["state"] = "unknown"
-            return 202, _acp_resp(rec)
-        return 200, _acp_resp(rec)
+            return 202, _acp_resp(rec, requested=operation_id)
+        return 200, _acp_resp(rec, requested=operation_id)
     if code >= 500:
         rec["state"] = "unknown"; rec["updated_at"] = int(time.time())
         try: _acp_ops_save(ops)
         except Exception: pass
-        return 202, _acp_resp(rec)
+        return 202, _acp_resp(rec, requested=operation_id)
     rec["state"] = "rejected"; rec["updated_at"] = int(time.time())
     try: _acp_ops_save(ops)
     except Exception: pass
-    return 502, _acp_resp(rec)
+    return 502, _acp_resp(rec, requested=operation_id)
 
 HTML = r"""<!doctype html><html lang="id" data-theme="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>ORBITAL Console — Oracle</title>
@@ -1081,12 +1086,13 @@ document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>acpReconc
 function acpClearPending(operation_id){let pend={};try{pend=JSON.parse(sessionStorage.getItem('orbitalAcpPending')||'{}')}catch(e){pend={}}
 let changed=false;for(const k of Object.keys(pend))if(pend[k]===operation_id){delete pend[k];changed=true}
 if(changed)sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend));return changed}
+function acpTerminalFor(d,req){return d&&(d.operation_id===req||d.requested_operation_id===req)}
 async function acpReconcile(operation_id){const tok=$('acpSendToken').value.trim();
 if(!tok){$('acpNote').textContent='× ACP send token terpisah wajib diisi — operator token saja tidak cukup.';return}
 try{const r=await authFetch('/api/acp/reconcile',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Acp-Send':tok},body:JSON.stringify({operation_id})});
 const d=await r.json();
-if(d.state==='confirmed'&&d.operation_id===operation_id){acpClearPending(operation_id);$('acpNote').textContent='✓ Terkonfirmasi backend (terminal) — tidak ada aksi baru dikirim.';loadAcp();return}
-if(d.state==='rejected'&&d.operation_id===operation_id){acpClearPending(operation_id);$('acpNote').textContent='× Ditolak backend (rejected, terminal) — aksi tidak diterapkan, tidak ada aksi baru dikirim.';loadAcp();return}
+if(d.state==='confirmed'&&acpTerminalFor(d,operation_id)){acpClearPending(operation_id);$('acpNote').textContent='✓ Terkonfirmasi backend (terminal) — tidak ada aksi baru dikirim.';loadAcp();return}
+if(d.state==='rejected'&&acpTerminalFor(d,operation_id)){acpClearPending(operation_id);$('acpNote').textContent='× Ditolak backend (rejected, terminal) — aksi tidak diterapkan, tidak ada aksi baru dikirim.';loadAcp();return}
 if(r.status===202||d.state==='unknown'||d.state==='pending'){$('acpNote').textContent='◷ Masih pending/unknown — cek status lagi nanti, jangan kirim aksi baru.';return}
 throw new Error(d.error||('HTTP '+r.status))}
 catch(e){$('acpNote').textContent='◷ Cek status belum pasti ('+e.message+') — operasi tetap tersimpan, coba lagi.'}}
@@ -1108,9 +1114,9 @@ try{const r=await authFetch('/api/acp/action',{method:'POST',headers:{'Content-T
 const d=await r.json();
 if(r.status===202||d.state==='unknown'||d.state==='pending'){
 $('acpNote').textContent='◷ pending/unknown: '+body.action+' mungkin sudah jalan di backend — jangan kirim aksi baru; klik aksi yang sama untuk reconcile dengan operation_id yang sama ('+body.operation_id.slice(0,8)+'…).';return}
-if(d.state==='rejected'&&d.operation_id===body.operation_id){acpClearPending(body.operation_id);
+if(d.state==='rejected'&&acpTerminalFor(d,body.operation_id)){acpClearPending(body.operation_id);
 $('acpNote').textContent='× Ditolak backend (rejected, terminal): '+body.action+' tidak diterapkan — klik lagi adalah operasi baru.';loadAcp();return}
-if(d.state==='confirmed'&&d.operation_id===body.operation_id){acpClearPending(body.operation_id);
+if(d.state==='confirmed'&&acpTerminalFor(d,body.operation_id)){acpClearPending(body.operation_id);
 $('acpNote').textContent=d.deduped?'✓ Sudah terkonfirmasi sebelumnya (deduped, terminal) — tidak ada aksi baru dikirim.':'Terkirim ke backend ACP: '+body.action+' · audit '+(d.id||'ok');
 if(body.action==='steer')$('acpText').value='';loadAcp();return}
 throw new Error(d.error||('HTTP '+r.status+' state '+(d.state||'?')))}
