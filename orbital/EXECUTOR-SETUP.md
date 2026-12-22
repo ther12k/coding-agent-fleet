@@ -11,8 +11,23 @@ anything; merging this documentation changes no runtime state.
 
 ## Configuration
 
-Set in the process environment or `orbital.env` (mode 600, never in
-the repo/chat/log). No secret values belong in this file or in git.
+Config sources differ by side — this matters:
+
+- **Hub variables** are read per key from the process environment
+  or from `orbital.env` (mode 600, never in the repo/chat/log).
+- **Adapter variables must be in the service process environment.**
+  `orbital.py` does not export `orbital.env` entries; it spawns the
+  adapter from its own `os.environ`, and `pi_adapter.py` reads its
+  variables only from its environment. Putting adapter variables
+  only in `orbital.env` lets the hub report ON while the first
+  `start` is rejected as unconfigured. Use the service manager's
+  environment (e.g. systemd `EnvironmentFile=`/`Environment=`) so
+  both sides see them.
+
+No secret values belong in this file or in git. Hub commands also
+require the operator token (`ORBITAL_OPERATOR_TOKEN`, header
+`X-Orbital-Operator`) — without it lease/heartbeat/command are
+unauthorized regardless of executor config.
 
 ### Hub side (`orbital.py`)
 
@@ -85,16 +100,24 @@ Run against the real hub path, in order; record exact outputs:
 2. **Lease + start**: lease the node, `start` a session, confirm
    the manager created it with permission `deny`.
 3. **Exact-token send**: `send` a prompt asking for one exact
-   token reply; the reply through the hub must match byte-for-byte.
+   token reply; the hub returns normalized stdout (stripped, last
+   2,000 chars), so require the exact token in that field — do not
+   claim raw byte fidelity.
 4. **Status/stop/resume**: each returns the real manager state;
    stop on a busy session fails fast (409, not an interrupt).
 5. **Fencing negative**: replay a command with the previous epoch
    after takeover → fenced, manager never runs.
 6. **Stall negative**: let the heartbeat age past 30s, then send
    → fenced as expired; a late refresh must not revive the epoch.
-7. **Reconcile drill**: force an outcome-unknown (e.g. manager
-   killed mid-send), confirm the op is retained, retry is blocked,
-   and `reconcile` with attestation clears it exactly once.
+7. **Reconcile drill — currently unavailable on this deployment.**
+   `Hub.reconcile()` is an in-process method; the deployed HTTP API
+   exposes only node/lease/heartbeat/command, and
+   `/api/acp/reconcile` is a separate ACP operation surface, not
+   Hub reconciliation. There is no approved same-hub operator
+   route yet, so a retained op cannot be cleared through the
+   documented API. Do not substitute a second Hub instance on the
+   live store or direct DB edits. Until that route exists and this
+   drill passes, node qualification stays HOLD.
 
 Until all seven pass on the target machine, treat the node as
 unproven: monitor-only, executor OFF.
