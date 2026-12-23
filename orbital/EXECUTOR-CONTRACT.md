@@ -1,14 +1,16 @@
 # ORBITAL Executor Contract — Slice0 (2026-12-19)
 
-Rizky started the executor 2026-12-19 13:17 WIB (HOLD lifted).
-Order (Neon verdict): Slice0 contract/UI shell, Slice1 Hub proof one Pi
-laptop node. Merge/deploy/publish/spend stay Rizky gates. Review gate
->=95, max 5 turns.
+Slice0 specifies the contract/UI shell; Slice1 adds the hub and Pi
+adapter for one node. This contract is not activation approval. Executor
+is OFF by default; live Pi qualification, activation, and deploy are
+separate operator decisions. PR merge requires exact-head target CI and
+the required reviews (≥95/100, up to 10 review/fix rounds).
 
 Operator configuration and the live proof checklist:
 [`EXECUTOR-SETUP.md`](EXECUTOR-SETUP.md). "Recovery" in this
-contract means operator reconciliation of retained ops — never
-automatic retry, never hub-restart recovery.
+contract means operator reconciliation of retained ops. A restart
+preserves retained rows; it does not resolve or automatically replay
+them.
 
 ## Invariants (never cut)
 - **Authz**: hub commands require the operator token (same
@@ -121,9 +123,9 @@ automatic retry, never hub-restart recovery.
   session, epoch, ok, detail) with sanitized metadata only.
   No secrets, no prompt bodies in audit detail.
 - **Adapter honesty**: hub never shells out itself; node adapters
-  (Pi via ACP session manager over SSH — proven route; HTTP bridge
-  later) return results or raise. Adapter errors surface as 502,
-  never fake success.
+  (Pi via ACP session manager over SSH) return results or raise.
+  Fixture results do not qualify that route on a live node. Adapter
+  errors surface as 502, never fake success.
 - **Floating mailbox never covered**: executor UI shell keeps the
   mailbox rail separate from Accept/Reject and executor controls
   (Arena B winner rule, Gemini judge 86 vs 69).
@@ -132,7 +134,8 @@ automatic retry, never hub-restart recovery.
 One node (`pi-laptop`): lease -> heartbeat -> start/send/status/stop/
 resume through the hub to the ACP session manager (Pi on Rizky's
 laptop, free-gateway model, permission deny). Proof = exact-token
-replies through the hub path + fencing/stall negative tests.
+replies through the hub path + fencing/stall negative tests. The live
+checklist in `EXECUTOR-SETUP.md` is separate from offline local tests.
 
 ## Out of scope
 Multi-node scheduling, deploy, publish, spend, browser control,

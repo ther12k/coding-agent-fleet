@@ -38,9 +38,10 @@ ORBITAL_SSH_PROXY='nc -X connect -x proxy:3130 %h %p'
 python3 collector.py
 ```
 
-## Deploy
+## Deploy (separate operator approval)
+These are reference commands, not a rollout step for a PR or a local test.
 ```bash
-mkdir -p /opt/orbital && cp orbital.py /opt/orbital/
+mkdir -p /opt/orbital && cp orbital.py hub.py pi_adapter.py /opt/orbital/
 printf 'ORBITAL_HOOK_TOKEN=...\nORBITAL_OPERATOR_TOKEN=...\n' > /opt/orbital/orbital.env
 chmod 600 /opt/orbital/orbital.env
 sudo cp orbital.service /etc/systemd/system/
@@ -57,7 +58,8 @@ bukan bagian merge — executor tetap OFF sampai operator mengaktifkan.
 
 ## Test
 ```bash
-cd orbital && python3 -m unittest test_orbital -v
+# From repository root. Install Node.js to include the console JS tests.
+python3 -m unittest discover -s orbital -p 'test_*.py' -v
 ```
 
 ## Rollback
