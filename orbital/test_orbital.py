@@ -1056,11 +1056,11 @@ console.log(JSON.stringify({perms:els.acpPerms.innerHTML,
         node = shutil.which("node")
         if not node: self.skipTest("node unavailable")
         html = orbital.HTML
-        fn = html[html.index("function acpClearPending"):
+        fn = html[html.index("let acpFeedback"):
                   html.index("async function loadAcp")]
         script = """
 const els={acpSendToken:{value:'tok'},acpNote:{textContent:''}};
-const $=id=>els[id];
+const $=id=>els[id];let acpSel='s1';
 let loads=0;const loadAcp=()=>loads++;
 const authFetch=async()=>({status:502,json:async()=>({state:'rejected',operation_id:'op-rej-1'})});
 """ + fn + """
@@ -1083,14 +1083,14 @@ console.log(JSON.stringify({note:els.acpNote.textContent,loads}))})();"""
         node = shutil.which("node")
         if not node: self.skipTest("node unavailable")
         html = orbital.HTML
-        fn = html[html.index("function acpClearPending"):
+        fn = html[html.index("let acpFeedback"):
                   html.index("\n$('acpSendToken').value=sessionStorage")]
         script = """
 const store={};global.sessionStorage={getItem:k=>store[k]||null,
  setItem:(k,v)=>store[k]=v};
 const els={acpSendToken:{value:'tok'},acpNote:{textContent:''},
  acpText:{value:'halo'}};
-const $=id=>els[id];let loads=0;
+const $=id=>els[id];let loads=0,acpSel='s1';
 const acpSess=()=>({id:'s1',label:'S1'});
 global.confirm=()=>true;
 let queue=[],sent=[];
@@ -1141,6 +1141,64 @@ loadAcp=()=>loads++;
         self.assertIn("tidak ada aksi baru", out["dedupNote"])
         self.assertIn("terminal", out["reconNote"])
         self.assertTrue(out["afterReconNewId"])
+
+    def test_acp_feedback_survives_refresh_and_stays_in_operation_context(self):
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        esc = html[html.index("const esc="):html.index("const stHtml=")]
+        fn = html[html.index("let acpCache"):
+                  html.index("\n$('acpSendToken').value=sessionStorage")]
+        script = esc + """
+const assert=require('node:assert/strict');
+const els={};const $=id=>els[id]||(els[id]={textContent:'',innerHTML:'',disabled:false,value:''});
+const store=new Map();global.sessionStorage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)};
+global.document={querySelectorAll:()=>[]};global.confirm=()=>true;
+const session=id=>({id,label:id,state:'idle',capabilities:{steer:true},pending_permissions:[]});
+const sessions=[session('s1'),session('s2')];
+let projection={state:'FRESH',backend_configured:true,sessions};
+let mode='rejected', delayed, posts=0;
+const reply=(d,status=200)=>({status,ok:status===200,json:async()=>d});
+const authFetch=async(url,opt)=>{
+ if(!opt){if(!projection)throw new Error('offline');return reply(projection)}
+ posts++;
+ const {operation_id}=JSON.parse(opt.body);
+ if(mode==='delay')return new Promise(resolve=>{delayed=()=>resolve(reply({state:'confirmed',operation_id}))});
+ return reply({state:mode,operation_id},mode==='rejected'?502:200);
+};
+""" + fn + """
+(async()=>{
+ $('acpSendToken').value='fixture';
+ await loadAcp();
+ await acpAction({action:'steer',text:'one'});
+ const rejected=$('acpNote').textContent;
+ assert.match(rejected,/rejected, terminal/);
+ projection={...projection,state:'STALE'};await loadAcp();
+ assert.equal($('acpNote').textContent,rejected);
+ assert.match($('acpHealth').textContent,/STALE/);assert.equal($('acpSteer').disabled,true);
+ projection=null;await loadAcp();
+ assert.equal($('acpNote').textContent,rejected);
+ assert.match($('acpHealth').textContent,/offline/);assert.equal($('acpSteer').disabled,true);
+ projection={state:'FRESH',backend_configured:false,sessions};await loadAcp();
+ assert.equal($('acpNote').textContent,rejected);
+ assert.match($('acpHealth').textContent,/read-only/);assert.equal($('acpSteer').disabled,true);
+ acpSel='s2';renderAcp();assert.equal($('acpNote').textContent,'');
+ acpSel='s1';renderAcp();assert.equal($('acpNote').textContent,rejected);
+ projection={state:'FRESH',backend_configured:true,sessions};await loadAcp();
+ mode='delay';const old=acpAction({action:'steer',text:'older'});
+ mode='rejected';await acpReconcile('op-newer-1','s2');
+ const newest=$('acpNote').textContent;
+ assert.match(newest,/session s2 · op op-newer.*rejected/);
+ $('acpText').value='new draft';delayed();await old;
+ assert.equal($('acpNote').textContent,newest);
+ assert.equal($('acpText').value,'new draft');
+ assert.equal(posts,3);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
