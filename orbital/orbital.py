@@ -1070,21 +1070,21 @@ $('acpSendToken').disabled=!a.backend_configured; // status-only reconcile needs
 $('acpHealth').textContent=a.state==='OFFLINE'&&!a.backend_configured?'ACP offline — aksi dinonaktifkan.':!a.backend_configured?'Backend intercept belum terkonfigurasi penuh (URL aman + send token + credential) — panel read-only jujur.':a.state!=='FRESH'?'Snapshot ACP '+a.state+' — aksi baru dinonaktifkan sampai data FRESH; cek status operasi unknown tetap bisa (status-only).':'Approve/deny terikat request + action hash + expiry, deny-by-default. Hanya session daemon ACP yang bisa di-intercept; run one-turn tidak bisa.';
 acpRenderFeedback();
 const perms=s?s.pending_permissions||[]:[];
-$('acpPerms').innerHTML=perms.map((p,i)=>`<div class="approval"><div class="warn">⚠ Permission request — deny-by-default</div>
+const permHtml=perms.map((p,i)=>`<div class="approval"><div class="warn">⚠ Permission request — deny-by-default</div>
 <h3>${esc(p.tool)}</h3><p>${esc(p.summary)}</p>
 <div class="kv"><span>Request</span><b>${esc(p.request_id)}</b></div>
 <div class="kv"><span>Action hash</span><b>${esc(p.action_hash.slice(0,16))}…</b></div>
 <div class="kv"><span>Expiry</span><b>${new Date(p.expires_at*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})} WIB</b></div>
 <div class="actions"><button class="primary" data-perm="${i}" data-dec="approve" ${live&&caps.permission?'':'disabled'}>Approve</button>
 <button class="danger" data-perm="${i}" data-dec="deny" ${live&&caps.permission?'':'disabled'}>Deny</button></div></div>`).join('');
-document.querySelectorAll('[data-perm]').forEach(b=>b.onclick=()=>{const p=perms[+b.dataset.perm];
-acpAction({action:b.dataset.dec,request_id:p.request_id,action_hash:p.action_hash,expires_at:p.expires_at})});
 const ops=a.operations||[]; // durable unknown independent of session list/selection
-if(ops.length)$('acpPerms').innerHTML+=ops.map(o=>`<div class="approval"><div class="warn">◷ Operasi ${esc(o.state)} — hasil belum pasti</div>
+$('acpPerms').innerHTML=permHtml+ops.map(o=>`<div class="approval"><div class="warn">◷ Operasi ${esc(o.state)} — hasil belum pasti</div>
 <h3>${esc(o.action)}${o.request_id?' · '+esc(o.request_id):''}</h3><p>Session ${esc(o.session_id||'-')}</p>
 <p>Aksi mungkin sudah jalan di backend. Cek status saja — tidak mengirim aksi baru.</p>
 <div class="kv"><span>Operation</span><b>${esc(o.operation_id.slice(0,8))}…</b></div>
 <div class="actions"><button data-reconcile="${esc(o.operation_id)}" ${a.backend_configured?'':'disabled'}>Cek status (reconcile)</button></div></div>`).join('');
+document.querySelectorAll('[data-perm]').forEach(b=>b.onclick=()=>{const p=perms[+b.dataset.perm];
+acpAction({action:b.dataset.dec,request_id:p.request_id,action_hash:p.action_hash,expires_at:p.expires_at})});
 document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>{
 const op=ops.find(o=>o.operation_id===b.dataset.reconcile);
 if(op)acpReconcile(op.operation_id,op.session_id)})}
@@ -1120,8 +1120,13 @@ if(r.status===202||d.state==='unknown'||d.state==='pending'){show('◷ Masih pen
 throw new Error(d.error||('HTTP '+r.status))}
 catch(e){show('◷ Cek status belum pasti ('+e.message+') — operasi tetap tersimpan, coba lagi.')}
 finally{acpInFlight.delete(operation_id)}}
-async function loadAcp(){try{const r=await authFetch('/api/acp');if(!r.ok)throw new Error('HTTP '+r.status);acpCache=await r.json();renderAcp()}
-catch(e){acpCache={state:'OFFLINE',backend_configured:false,sessions:[]};renderAcp();$('acpRail').innerHTML='<div class="empty"><b>ACP offline</b>Endpoint belum tersedia ('+esc(e.message)+').</div>'}}
+let acpRefreshGeneration=0;
+async function loadAcp(){const generation=++acpRefreshGeneration;
+try{const r=await authFetch('/api/acp');if(!r.ok)throw new Error('HTTP '+r.status);
+const projection=await r.json();if(generation!==acpRefreshGeneration)return;
+acpCache=projection;renderAcp()}
+catch(e){if(generation!==acpRefreshGeneration)return;
+acpCache={state:'OFFLINE',backend_configured:false,sessions:[]};renderAcp();$('acpRail').innerHTML='<div class="empty"><b>ACP offline</b>Endpoint belum tersedia ('+esc(e.message)+').</div>'}}
 async function acpAction(extra){const s=acpSess();if(!s||(extra.action==='steer'&&!extra.text.trim()))return;
 const tok=$('acpSendToken').value.trim();
 if(!tok){acpSetFeedback(acpBeginFeedback(),'× ACP send token terpisah wajib diisi — operator token saja tidak cukup.');return}

@@ -1091,6 +1091,97 @@ const authFetch=async(url,opt)=>{
                            text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_terminal_acp_refresh_supersedes_older_response(self):
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        esc = html[html.index("const esc="):html.index("const stHtml=")]
+        fn = html[html.index("let acpCache"):html.index("async function acpAction")]
+        script = esc + """
+const assert=require('node:assert/strict');
+const els={};const $=id=>els[id]||(els[id]={value:''});
+global.sessionStorage={getItem:()=>null};
+global.document={querySelectorAll:()=>[]};
+const op={session_id:'s1',operation_id:'op-race-1',state:'unknown',action:'steer'};
+const session={id:'s1',label:'S1',state:'idle',capabilities:{steer:true},pending_permissions:[]};
+const fresh={state:'FRESH',backend_configured:true,sessions:[session],operations:[op]};
+const stale={...fresh,state:'STALE',operations:[]};
+const reply=data=>({ok:true,json:async()=>data});
+let reads=0,resolveOld,rejectOld;
+const oldBody=new Promise((resolve,reject)=>{resolveOld=resolve;rejectOld=reject});
+const authFetch=async(url,opt)=>{
+ if(url==='/api/acp/reconcile'){
+  assert.deepEqual(JSON.parse(opt.body),{operation_id:op.operation_id});
+  return reply({...op,state:'confirmed'});
+ }
+ assert.equal(url,'/api/acp');
+ return ++reads===1?{ok:true,json:()=>oldBody}:reply(stale);
+};
+""" + fn + """
+function assertTerminalView(){
+ assert.equal($('acpState').textContent,'STALE');
+ assert.doesNotMatch($('acpPerms').innerHTML,/data-reconcile/);
+ assert.equal($('acpSteer').disabled,true);
+ assert.equal($('acpSendToken').disabled,false);
+ assert.match($('acpNote').textContent,/op op-race-.*Terkonfirmasi backend.*terminal/);
+}
+(async()=>{
+ $('acpSendToken').value='tok';acpCache=fresh;renderAcp();
+ assert.match($('acpPerms').innerHTML,/data-reconcile="op-race-1"/);
+ assert.equal($('acpSteer').disabled,false);
+ const older=loadAcp();
+ await acpReconcile(op.operation_id,op.session_id);
+ await new Promise(setImmediate); // let the terminal reconciliation refresh finish
+ assert.equal(reads,2);
+ assertTerminalView();
+ if(process.argv[1]==='failure')rejectOld(new Error('older response body failed'));
+ else resolveOld(fresh);
+ await older;
+ assertTerminalView();
+})().catch(e=>{console.error(e);process.exitCode=1});"""
+        for result in ("success", "failure"):
+            with self.subTest(superseded=result):
+                r = subprocess.run([node, "-e", script, result], capture_output=True,
+                                   text=True, timeout=20)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_acp_permission_handlers_survive_rendering_unknown_operations(self):
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        esc = html[html.index("const esc="):html.index("const stHtml=")]
+        fn = html[html.index("let acpCache"):html.index("async function acpReconcile")]
+        script = esc + """
+const assert=require('node:assert/strict');
+let buttons=[],markup='';
+const els={acpPerms:{
+ get innerHTML(){return markup},
+ set innerHTML(html){ // Assigning innerHTML replaces the existing button nodes.
+  markup=html;
+  buttons=Array.from(html.matchAll(/data-perm="(\\d+)" data-dec="(approve|deny)"/g),
+    ([_,perm,dec])=>({dataset:{perm,dec},onclick:null}));
+ }
+}};
+const $=id=>els[id]||(els[id]={});
+global.document={querySelectorAll:q=>q==='[data-perm]'?buttons:[]};
+const actions=[];const acpAction=body=>actions.push(body);
+""" + fn + """
+const permission={tool:'tool',summary:'summary',request_id:'r1',action_hash:'ab'.repeat(32),expires_at:1234};
+acpCache={state:'FRESH',backend_configured:true,sessions:[{id:'s1',label:'S1',state:'idle',
+ capabilities:{permission:true},pending_permissions:[permission]}],
+ operations:[{session_id:'s1',operation_id:'op-other-1',state:'unknown',action:'interrupt'}]};
+renderAcp();
+assert.match(markup,/data-reconcile="op-other-1"/);
+assert.equal(buttons.length,2);
+for(const button of buttons)button.onclick();
+const {request_id,action_hash,expires_at}=permission;
+assert.deepEqual(actions,['approve','deny'].map(action=>({action,request_id,action_hash,expires_at})));"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_acp_terminal_feedback_states(self):
         # Dot R1 P2: rejected/confirmed/deduped/unknown separated in UI;
         # pending ID cleared only on terminal matching operation_id,
