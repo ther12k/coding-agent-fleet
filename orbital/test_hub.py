@@ -531,6 +531,25 @@ class HubTest(unittest.TestCase):
         self.assertEqual(parse_disposition(
             "ORBITAL_DISPOSITION=completed\n", 0), "completed")
 
+    def test_real_wrapper_missing_command_rejects_and_releases(self):
+        from unittest.mock import patch
+        import orbital
+
+        hub = Hub(os.path.join(self.dir, "unconfigured.db"),
+                  orbital.pi_adapter, now=self.clock)
+        self.addCleanup(hub.db.close)
+        hub.lease("pi-laptop", "h")
+        with patch.object(orbital, "_env", return_value=""), \
+             patch.object(orbital.subprocess, "run") as run:
+            with self.assertRaises(HubError) as error:
+                hub.command("h", "send", "pi-laptop", 1, "s1", "hi")
+            run.assert_not_called()
+        self.assertEqual(error.exception.code, 502)
+        self.assertEqual(error.exception.msg, "adapter rejected before effect")
+        self.assertEqual(hub.reconciliations(), [])
+        count, = hub.db.execute("SELECT COUNT(*) FROM in_flight").fetchone()
+        self.assertEqual(count, 0)
+
     def test_real_wrapper_shared_identity_child_2_9_unknown(self):
         # Real wrapper (orbital.pi_adapter) + real pi_adapter.py +
         # dummy manager exiting 2/9 AFTER submission: must be

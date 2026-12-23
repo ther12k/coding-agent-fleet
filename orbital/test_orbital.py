@@ -1049,30 +1049,47 @@ console.log(JSON.stringify({perms:els.acpPerms.innerHTML,
         self.assertFalse(out["tokenDisabled"])
         self.assertEqual(out["dispatch"], 0)
 
-    def test_reconcile_rejected_render_explicit_refresh(self):
-        # Dot R5 P3: rejected reconcile response renders explicitly and
-        # refreshes (removing the cached unknown op), no new dispatch.
+    def test_reconcile_rejected_receipt_survives_session_restoration(self):
         import shutil, subprocess
         node = shutil.which("node")
         if not node: self.skipTest("node unavailable")
         html = orbital.HTML
-        fn = html[html.index("let acpFeedback"):
-                  html.index("async function loadAcp")]
-        script = """
-const els={acpSendToken:{value:'tok'},acpNote:{textContent:''}};
-const $=id=>els[id];let acpSel='s1';
-let loads=0;const loadAcp=()=>loads++;
-const authFetch=async()=>({status:502,json:async()=>({state:'rejected',operation_id:'op-rej-1'})});
+        esc = html[html.index("const esc="):html.index("const stHtml=")]
+        fn = html[html.index("let acpCache"):html.index("async function acpAction")]
+        script = esc + """
+const assert=require('node:assert/strict');
+const els={};const $=id=>els[id]||(els[id]={value:'tok'});
+const store=new Map();global.sessionStorage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)};
+const button={dataset:{reconcile:'op-rej-1'}};
+global.document={querySelectorAll:q=>q==='[data-reconcile]'?[button]:[]};
+const op={session_id:'s1',operation_id:'op-rej-1',state:'unknown',action:'steer'};
+const projection={state:'FRESH',backend_configured:true};
+const session=id=>({id,label:id,state:'idle',capabilities:{},pending_permissions:[]});
+let requests=[];
+const authFetch=async(url,opt)=>{
+ requests.push(url);
+ if(url==='/api/acp/reconcile'){
+  assert.deepEqual(JSON.parse(opt.body),{operation_id:op.operation_id});
+  return {status:502,json:async()=>({...op,state:'rejected'})};
+ }
+ return {ok:true,json:async()=>({...projection,sessions:[session('s2'),session('s1')]})};
+};
 """ + fn + """
-(async()=>{await acpReconcile('op-rej-1');
-console.log(JSON.stringify({note:els.acpNote.textContent,loads}))})();"""
+(async()=>{
+ acpCache={...projection,sessions:[],operations:[op]};renderAcp();
+ assert.equal(acpSel,null);
+ button.onclick();
+ await new Promise(setImmediate); // terminal receipt refresh completes
+ assert.deepEqual(requests,['/api/acp/reconcile','/api/acp']);
+ assert.equal(acpSel,'s2');
+ assert.doesNotMatch($('acpPerms').innerHTML,/op-rej-1/);
+ assert.match($('acpNote').textContent,/session s1 · op op-rej-1.*rejected.*tidak diterapkan/);
+ acpSel='s1';renderAcp();
+ assert.match($('acpNote').textContent,/session s1 · op op-rej-1.*rejected/);
+})().catch(e=>{console.error(e);process.exitCode=1});"""
         r = subprocess.run([node, "-e", script], capture_output=True,
                            text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
-        out = json.loads(r.stdout)
-        self.assertIn("rejected", out["note"])
-        self.assertIn("tidak diterapkan", out["note"])
-        self.assertEqual(out["loads"], 1)
 
     def test_acp_terminal_feedback_states(self):
         # Dot R1 P2: rejected/confirmed/deduped/unknown separated in UI;
@@ -1116,11 +1133,14 @@ loadAcp=()=>loads++;
  await acpAction({action:'steer',text:'lagi'});
  out.timeoutSameId=sent[3].operation_id===sent[2].operation_id;
  out.dedupNote=els.acpNote.textContent;
- // status-only confirmed clears, identical steer then mints new ID
+ // status-only confirmed clears the pending ID and matching draft
+ els.acpText.value='tiga';
  queue=[{throw:true}];await acpAction({action:'steer',text:'tiga'});
  const opId=sent[4].operation_id;
  queue=[{status:200,body:{state:'confirmed',deduped:true}}];
- await acpReconcile(opId);out.reconNote=els.acpNote.textContent;
+ await acpReconcile(opId,'s1');out.reconNote=els.acpNote.textContent;
+ out.reconDraft=els.acpText.value;
+ els.acpText.value='tiga'; // deliberate new intent
  queue=[{status:200,body:{state:'confirmed',deduped:false,id:'a3'}}];
  await acpAction({action:'steer',text:'tiga'});
  out.afterReconNewId=sent[6].operation_id!==opId;
@@ -1140,7 +1160,53 @@ loadAcp=()=>loads++;
         self.assertIn("deduped, terminal", out["dedupNote"])
         self.assertIn("tidak ada aksi baru", out["dedupNote"])
         self.assertIn("terminal", out["reconNote"])
+        self.assertEqual(out["reconDraft"], "")
         self.assertTrue(out["afterReconNewId"])
+
+    def test_acp_overlapping_identical_steer_does_not_leave_retry(self):
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        fn = html[html.index("let acpFeedback"):
+                  html.index("\n$('floatMailbox').onclick")]
+        script = """
+const assert=require('node:assert/strict');
+const els={acpSendToken:{value:'tok'},acpNote:{textContent:''},acpText:{value:'hello'},
+ acpSteer:{},acpInterrupt:{},acpCancel:{}};
+const $=id=>els[id];const acpSel='s1';const acpSess=()=>({id:acpSel,label:'S1'});
+const store=new Map();global.sessionStorage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)};
+let sends=[],finish;
+global.confirm=()=>true;
+const authFetch=async(url,opt)=>{
+ const body=JSON.parse(opt.body);sends.push(body);
+ if(sends.length===2)throw new Error('timeout');
+ if(sends.length===1)return new Promise(resolve=>{
+  finish=()=>resolve({status:200,json:async()=>({state:'confirmed',operation_id:body.operation_id})});
+ });
+ return {status:200,json:async()=>({state:'confirmed',operation_id:body.operation_id})};
+};
+""" + fn + """
+loadAcp=()=>{};
+(async()=>{
+ $('acpSendToken').value='tok';
+ const first=$('acpSteer').onclick();
+ await $('acpSteer').onclick();
+ await acpReconcile(sends[0].operation_id,'s1'); // same identity is also busy for status-only
+ finish();await first;
+ assert.match($('acpNote').textContent,/Terkirim/);
+ assert.equal($('acpText').value,'');
+ assert.deepEqual(JSON.parse(store.get('orbitalAcpPending')),{});
+ await $('acpSteer').onclick(); // queued click cannot send the cleared draft
+ assert.equal(sends.length,1);
+ $('acpText').value='hello';
+ await $('acpSteer').onclick(); // explicitly re-entering the same text is a new intent
+ assert.equal(sends.length,2);
+ assert.notEqual(sends[1].operation_id,sends[0].operation_id);
+})().catch(e=>{console.error(e);process.exitCode=1});"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_acp_feedback_survives_refresh_and_stays_in_operation_context(self):
         import shutil, subprocess

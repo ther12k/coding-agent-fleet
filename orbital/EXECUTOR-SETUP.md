@@ -110,7 +110,7 @@ Record the commit, runtime versions, results/skips, and any deviation:
 
 | Evidence | Local fixture assertion | Not established offline |
 |---|---|---|
-| Admission/config | Missing adapter is rejected before effect; a valid admission carries one op identity into the wrapper. | Real Pi version, negotiation, and session start. |
+| Admission/config | The real wrapper rejects a missing adapter command without starting a subprocess or retaining a drain marker; a valid admission carries one op identity into the wrapper. | Real Pi version, negotiation, and session start. |
 | Ownership turnover | A stale epoch cannot call the fake manager. A late response cannot overwrite a new owner's session state. | Real agent-side behavior during ownership change. |
 | Lost acknowledgment/restart | Reopening the database retains `unknown`; retry and takeover cannot dispatch before reconciliation. | Actual remote effect or quiescence after loss. |
 | Reconciliation | Read/status and resolve use the authenticated shared hub; unknown outcomes require literal termination attestation. | Truth of a production attestation. |
