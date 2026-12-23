@@ -896,6 +896,102 @@ class HubTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(self.hub.reconciliations(), [])
 
+    def test_two_hub_late_success_cannot_overwrite_new_owner_state(self):
+        # The simulated old adapter finishes its downstream submission, then
+        # stalls returning the result. Attestation concerns new submissions,
+        # so the other Hub can reconcile after liveness is no longer fresh.
+        entered, release = threading.Event(), threading.Event()
+        old_calls, errors = [], []
+
+        def delayed(action, node, sid, text, epoch=None, op_id=None):
+            old_calls.append(op_id)
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("fixture failed to release old response")
+            return {"echo": action}
+
+        db = os.path.join(self.dir, "late.db")
+        old = Hub(db, delayed, now=self.clock)
+        new = Hub(db, self.adapter, now=self.clock)
+        self.addCleanup(old.db.close)
+        self.addCleanup(new.db.close)
+        old._active_heartbeat = lambda *_: None  # simulate lost liveness
+        old.lease("pi-laptop", "old")
+
+        def run_old():
+            try:
+                old.command("old", "start", "pi-laptop", 1, "s1")
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=run_old, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            op = new.reconciliations()[0]["op_id"]
+            with self.assertRaises(HubError) as blocked:
+                new.reconcile("new", op, "applied", confirm_terminated=True)
+            self.assertEqual(blocked.exception.code, 409)
+            self.assertIn("still in progress", blocked.exception.msg)
+            with new.db:
+                new.db.execute("UPDATE in_flight SET active_at=0 WHERE op_id=?", (op,))
+            new.reconcile("new", op, "applied", confirm_terminated=True)
+            self.assertEqual(new.lease("pi-laptop", "new")["lease_epoch"], 2)
+            new.command("new", "stop", "pi-laptop", 2, "s1")
+        finally:
+            release.set()
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], HubError)
+        self.assertEqual(errors[0].code, 409)
+        self.assertIn("stale finalizer fenced", errors[0].msg)
+        self.assertEqual(old_calls, [op])
+        self.assertEqual([c[0] for c in self.adapter.calls], ["stop"])
+        self.assertEqual(new.reconciliations(), [])
+        self.assertEqual(new.db.execute("SELECT COUNT(*) FROM in_flight").fetchone()[0], 0)
+        self.assertEqual(tuple(new.db.execute(
+            "SELECT state, lease_epoch FROM sessions WHERE session_id='s1'"
+        ).fetchone()), ("closed", 2))
+
+    def test_restart_retains_unknown_and_blocks_retry_until_reconciled(self):
+        db = os.path.join(self.dir, "restart.db")
+        submissions = []
+
+        def no_ack(action, node, sid, text, epoch=None, op_id=None):
+            submissions.append(op_id)
+            raise AdapterUnknown("fixture: submission observed; acknowledgment lost")
+
+        old = Hub(db, no_ack, now=self.clock)
+        try:
+            old.lease("pi-laptop", "old")
+            with self.assertRaises(HubError) as err:
+                old.command("old", "send", "pi-laptop", 1, "s1", "fixture")
+            self.assertEqual(err.exception.code, 502)
+        finally:
+            old.db.close()
+
+        restarted = Hub(db, self.adapter, now=self.clock)
+        self.addCleanup(restarted.db.close)
+        op, = submissions
+        retained, = restarted.reconciliations()
+        self.assertEqual((retained["op_id"], retained["disposition"]), (op, "unknown"))
+        for attempt in (
+            lambda: restarted.command("old", "send", "pi-laptop", 1, "s1", "fixture"),
+            lambda: restarted.lease("pi-laptop", "new"),
+            lambda: restarted.reconcile("new", op, "applied"),
+        ):
+            with self.assertRaises(HubError) as blocked:
+                attempt()
+            self.assertEqual(blocked.exception.code, 409)
+        self.assertEqual(restarted.reconciliations(), [retained])
+        self.assertEqual(self.adapter.calls, [])
+        restarted.reconcile("new", op, "applied", confirm_terminated=True)
+        self.assertEqual(restarted.reconciliations(), [])
+        self.assertEqual(restarted.db.execute("SELECT COUNT(*) FROM in_flight").fetchone()[0], 0)
+        self.assertEqual(restarted.lease("pi-laptop", "new")["lease_epoch"], 2)
+        self.assertEqual(self.adapter.calls, [])
+
     def test_astra_p2_session_required_and_actor_validated(self):
         with self.assertRaises(HubError) as e:
             self.hub.command("h", "stop", "pi-laptop", 1)
