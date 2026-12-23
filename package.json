@@ -1,9 +1,10 @@
 {
   "description": "Thin broker for a fleet of equal coding agents: durable job queue, atomic claims, leases, capability routing.",
   "engines": {
-    "bun": ">=1.2"
+    "bun": "1.5.0"
   },
   "name": "coding-agent-fleet",
+  "packageManager": "bun@1.5.0",
   "private": true,
   "scripts": {
     "dev": "vite --host 127.0.0.1",
