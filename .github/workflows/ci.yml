@@ -22,20 +22,20 @@ jobs:
         with:
           node-version: '24.22.3'
       - name: Install locked dependencies
-        run: npx --yes bun@1.4.5 install --frozen-lockfile
+        run: npx --yes bun@1.5.0 install --frozen-lockfile
       - name: Run unit and API tests
-        run: npx --yes bun@1.4.5 run test
+        run: npx --yes bun@1.5.0 run test
       - name: Build React console
-        run: npx --yes bun@1.4.5 run build
+        run: npx --yes bun@1.5.0 run build
       - name: Run end-to-end test (broker + worker pollers)
         env:
-          BUN: npx --yes bun@1.4.5
+          BUN: npx --yes bun@1.5.0
         run: bash tests/e2e-local.sh
       - name: Smoke-test broker lifecycle (submit, lease, cancel)
         shell: bash
         run: |
           set -euo pipefail
-          BUN="npx --yes bun@1.4.5"
+          BUN="npx --yes bun@1.5.0"
           $BUN -e 'const c=crypto.randomUUID(), w=crypto.randomUUID(); await Bun.write("tokens.json", JSON.stringify({[c]:{workerId:"console",submit:["demo.health.read.v1"],work:[]},[w]:{workerId:"worker-a",submit:[],work:["demo.health.read.v1"]}},null,2)); await Bun.write(process.env.RUNNER_TEMP + "/console-token", c); await Bun.write(process.env.RUNNER_TEMP + "/worker-token", w)'
           chmod 600 tokens.json
           CONSOLE_TOKEN=$(cat "$RUNNER_TEMP/console-token")

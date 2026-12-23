@@ -1,5 +1,5 @@
 # Reproducible one-image packaging: Bun API + built React assets.
-FROM docker.io/oven/bun:1.2 AS build
+FROM docker.io/oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS build
 WORKDIR /app
 COPY package.json ./
 RUN bun install
@@ -7,7 +7,7 @@ COPY vite.config.ts tsconfig.json ./
 COPY ui ./ui
 RUN bun run build
 
-FROM docker.io/oven/bun:1.2 AS runtime
+FROM docker.io/oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS runtime
 WORKDIR /app
 ENV NODE_ENV=production BROKER_HOST=0.0.0.0 BROKER_PORT=3000 BROKER_DB=/data/broker.db
 COPY package.json ./

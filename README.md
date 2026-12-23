@@ -45,7 +45,7 @@ Early prototype. The broker, capability manifests, tokens, and console are being
 
 ## Run the combined prototype
 
-Install Bun 1.2 or newer. From the project root, install dependencies and build the React console:
+Install Bun 1.5.0. From the project root, install dependencies and build the React console:
 
 ```sh
 bun install
