@@ -1057,6 +1057,7 @@ $('acpRail').innerHTML=ss.length?ss.map(s=>`<button class="acpsess ${s.id===acpS
 :'<div class="empty"><b>Tidak ada session ACP</b>Session daemon tampil saat collector mengirim snapshot.</div>';
 document.querySelectorAll('[data-acp]').forEach(b=>b.onclick=()=>{acpSel=b.dataset.acp;renderAcp()});
 const s=acpSess(),live=!!a.backend_configured&&a.state==='FRESH',caps=s?s.capabilities:{};
+acpRenderDraft(s?s.id:null);
 $('acpTitle').textContent=s?s.label:'Session';
 $('acpSub').textContent=s?`${s.id} · ${s.adapter||'acp'} · ${s.state}`:'Pilih session di rail.';
 $('acpCaps').innerHTML=s?['steer','interrupt','cancel','permission'].map(k=>`<span class="chip">${k}: ${caps[k]?'ya':'tidak'}</span>`).join(''):'';
@@ -1087,19 +1088,22 @@ if(ops.length)$('acpPerms').innerHTML+=ops.map(o=>`<div class="approval"><div cl
 document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>{
 const op=ops.find(o=>o.operation_id===b.dataset.reconcile);
 if(op)acpReconcile(op.operation_id,op.session_id)})}
-let acpFeedback=null;
-const acpInFlight=new Set();
+let acpFeedback=null,acpDraftView=null;
+const acpInFlight=new Set(),acpDrafts=new Map();
+function acpRenderDraft(session_id){if(session_id===acpDraftView)return;
+acpDraftView=session_id;$('acpText').value=acpDrafts.get(session_id)?.text??''}
 function acpRenderFeedback(){const f=acpFeedback;
 // The status-only operation list spans sessions, so its labeled receipts do too.
 $('acpNote').textContent=f&&(f.operation_id||f.view===acpSel)?f.message:''}
 function acpBeginFeedback(operation_id=null){acpFeedback={view:acpSel,operation_id,message:''};acpRenderFeedback();return acpFeedback}
 function acpSetFeedback(f,message){if(f!==acpFeedback)return;f.message=message;acpRenderFeedback()}
 function acpClearPending(operation_id,confirmed=false){let pend={};try{pend=JSON.parse(sessionStorage.getItem('orbitalAcpPending')||'{}')}catch(e){pend={}}
-// Clear only the confirmed steer's exact draft, even if another receipt is visible.
-const draftKey=confirmed&&JSON.stringify({session_id:acpSel,action:'steer',text:$('acpText').value});
-let changed=false;for(const k of Object.keys(pend))if(pend[k]===operation_id){
-if(k===draftKey)$('acpText').value='';
-delete pend[k];changed=true}
+// Each edit replaces its session's draft and drops the submitted operation binding.
+for(const [session_id,draft] of acpDrafts)if(draft.operation_id===operation_id){
+if(!confirmed){delete draft.operation_id;continue}
+acpDrafts.delete(session_id);
+if(acpDraftView===session_id&&$('acpText').value===draft.text)$('acpText').value=''}
+let changed=false;for(const k of Object.keys(pend))if(pend[k]===operation_id){delete pend[k];changed=true}
 if(changed)sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend))}
 function acpTerminalFor(d,req){return d&&(d.operation_id===req||d.requested_operation_id===req)}
 async function acpReconcile(operation_id,session_id){if(acpInFlight.has(operation_id))return;
@@ -1132,6 +1136,7 @@ body.operation_id=pend[pendKey];
 if(acpInFlight.has(body.operation_id))return;
 sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend));
 if(!confirm('Aksi '+body.action+' ke session '+s.label+'?'+(body.action==='steer'?'\nSteer antre turn berikutnya.':'')))return;
+if(body.action==='steer')acpDrafts.set(s.id,{text:body.text,operation_id:body.operation_id});
 const feedback=acpBeginFeedback();
 acpInFlight.add(body.operation_id);
 const show=message=>acpSetFeedback(feedback,body.request_id?body.request_id+' · '+message:message);
@@ -1149,6 +1154,7 @@ catch(e){show('◷ pending/unknown: hasil '+body.action+' belum pasti ('+e.messa
 finally{acpInFlight.delete(body.operation_id)}}
 $('acpSendToken').value=sessionStorage.getItem('orbitalAcpSend')||'';
 $('acpSendToken').onchange=e=>sessionStorage.setItem('orbitalAcpSend',e.target.value);
+$('acpText').oninput=e=>{if(acpDraftView!==null)acpDrafts.set(acpDraftView,{text:e.target.value})};
 $('acpSteer').onclick=()=>acpAction({action:'steer',text:$('acpText').value});
 $('acpInterrupt').onclick=()=>acpAction({action:'interrupt'});
 $('acpCancel').onclick=()=>acpAction({action:'cancel'});

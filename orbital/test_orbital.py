@@ -1118,6 +1118,7 @@ const authFetch=async(url,opt)=>{const b=JSON.parse(opt.body);sent.push(b);
 """ + fn + """
 loadAcp=()=>loads++;
 (async()=>{const out={};
+ acpRenderDraft(acpSel);els.acpText.value='halo';
  // rejected: terminal note, ID cleared, retry mints new ID
  queue=[{status:502,body:{state:'rejected'}}];
  await acpAction({action:'steer',text:'halo'});
@@ -1190,6 +1191,7 @@ const authFetch=async(url,opt)=>{
 loadAcp=()=>{};
 (async()=>{
  $('acpSendToken').value='tok';
+ acpRenderDraft(acpSel);$('acpText').value='hello';
  const first=$('acpSteer').onclick();
  await $('acpSteer').onclick();
  await acpReconcile(sends[0].operation_id,'s1'); // same identity is also busy for status-only
@@ -1203,6 +1205,68 @@ loadAcp=()=>{};
  await $('acpSteer').onclick(); // explicitly re-entering the same text is a new intent
  assert.equal(sends.length,2);
  assert.notEqual(sends[1].operation_id,sends[0].operation_id);
+})().catch(e=>{console.error(e);process.exitCode=1});"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_acp_confirmation_clears_only_the_submitted_session_draft_revision(self):
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node: self.skipTest("node unavailable")
+        html = orbital.HTML
+        esc = html[html.index("const esc="):html.index("const stHtml=")]
+        fn = html[html.index("let acpCache"):html.index("\n$('floatMailbox').onclick")]
+        script = esc + """
+const assert=require('node:assert/strict');
+const els={};const $=id=>els[id]||(els[id]={value:''});
+const store=new Map();global.sessionStorage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)};
+const buttons=['s1','s2'].map(acp=>({dataset:{acp}}));
+global.document={querySelectorAll:q=>q==='[data-acp]'?buttons:[]};global.confirm=()=>true;
+const sessions=buttons.map(({dataset:{acp:id}})=>({id,label:id,state:'idle',
+ capabilities:{steer:true},pending_permissions:[]}));
+const projection={state:'FRESH',backend_configured:true,sessions};
+const reply=(data,status=200)=>({status,ok:status===200,json:async()=>data});
+const sends=[];let mode,finish;
+const authFetch=async(url,opt)=>{
+ if(url==='/api/acp')return reply(projection);
+ const body=JSON.parse(opt.body);
+ if(url==='/api/acp/action')sends.push(body);
+ else {assert.equal(url,'/api/acp/reconcile');assert.deepEqual(body,{operation_id:sends.at(-1).operation_id})}
+ const terminal=reply({state:'confirmed',operation_id:body.operation_id});
+ if(mode==='unknown')return reply({state:'unknown'},202);
+ if(mode==='delay')return new Promise(resolve=>{finish=()=>resolve(terminal)});
+ return terminal;
+};
+""" + fn + """
+const select=id=>buttons.find(b=>b.dataset.acp===id).onclick();
+const input=text=>{const field=$('acpText');field.value=text;field.oninput?.({target:field})};
+async function exercise({reconcile=false,otherDraft=false,edit=false}={}){
+ select('s1');input('hello');
+ mode=reconcile?'unknown':'delay';
+ let terminal=$('acpSteer').onclick();
+ assert.equal(sends.at(-1).session_id,'s1');
+ if(edit){input('changed');input('hello')} // same text, but not the sent revision
+ select('s2');
+ if(otherDraft)input('hello'); // same text, but a different owner
+ if(reconcile){
+  await terminal;mode='delay';terminal=acpReconcile(sends.at(-1).operation_id,'s1');
+ }
+ mode='confirmed';finish();await terminal;
+ if(otherDraft)assert.equal($('acpText').value,'hello','s2 draft survives s1 confirmation');
+ select('s1');
+ if(edit){assert.equal($('acpText').value,'hello','edited s1 draft survives');return}
+ const before=sends.length;
+ await $('acpSteer').onclick();
+ assert.equal(sends.length,before,'untouched confirmed s1 draft cannot be sent again');
+ assert.equal($('acpText').value,'');
+ if(otherDraft){select('s2');assert.equal($('acpText').value,'hello')}
+}
+(async()=>{
+ $('acpSendToken').value='tok';await loadAcp();
+ await exercise();
+ await exercise({reconcile:true,otherDraft:true});
+ await exercise({edit:true});
 })().catch(e=>{console.error(e);process.exitCode=1});"""
         r = subprocess.run([node, "-e", script], capture_output=True,
                            text=True, timeout=20)
