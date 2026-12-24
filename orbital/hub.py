@@ -299,6 +299,20 @@ class Hub:
                         safe_epoch, False, msg)
         raise HubError(code, msg)
 
+    def record_rejection(self, actor, action, node_id, sid, epoch, detail):
+        """Audit a pre-Hub refusal (e.g. node-binding 403 at the HTTP
+        layer) with sanitized metadata only; no lease, no adapter."""
+        safe_action = action if isinstance(action, str) \
+            and action in ACTIONS | {"lease", "heartbeat"} else "command"
+        safe_node = node_id if isinstance(node_id, str) \
+            and NODE_RE.fullmatch(node_id) else None
+        safe_sid = sid if isinstance(sid, str) \
+            and SESSION_RE.fullmatch(sid) else None
+        safe_epoch = epoch if type(epoch) is int and 1 <= epoch < 2**63 else None
+        with self.lock, self.db:
+            self._audit(str(actor)[:64], safe_action, safe_node, safe_sid,
+                        safe_epoch, False, str(detail)[:200])
+
     def command(self, actor, action, node_id, epoch, session_id=None,
                 text=None):
         if not isinstance(actor, str) or not actor.strip():

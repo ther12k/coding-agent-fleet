@@ -1306,6 +1306,20 @@ class H(BaseHTTPRequestHandler):
                         not _env("ORBITAL_NODE_ID")
                         or not isinstance(d, dict)
                         or d.get("node_id") != _env("ORBITAL_NODE_ID")):
+                    # Audit the refusal (contract: every reject audited);
+                    # no lease created, adapter never invoked.
+                    try:
+                        hub().record_rejection(
+                            OPERATOR_ID,
+                            {"lease": "lease", "heartbeat": "heartbeat"}.get(
+                                self.path.rsplit("/", 1)[1],
+                                d.get("action") if isinstance(d, dict) else None),
+                            d.get("node_id") if isinstance(d, dict) else None,
+                            d.get("session_id") if isinstance(d, dict) else None,
+                            d.get("lease_epoch") if isinstance(d, dict) else None,
+                            "node not bound to configured adapter target")
+                    except Exception:
+                        return self.sendb(500, '{"error":"audit failed"}')
                     return self.sendb(403, '{"error":"node not bound to configured adapter target"}')
                 h = hub()
                 if self.path == "/api/hub/lease":

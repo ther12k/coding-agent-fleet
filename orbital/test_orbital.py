@@ -704,6 +704,34 @@ class HubReconcileRoute(unittest.TestCase):
                 {"op_id": "x", "resolution": "applied"}, op)[0], 503)
         finally:
             orbital.EXECUTOR_ON = True
+    def test_wrong_node_refusals_audited_no_lease(self):
+        op = {"X-Orbital-Operator": "op-test"}
+        os.environ["ORBITAL_NODE_ID"] = "pi-laptop"
+        try:
+            h = orbital.hub()
+            before = h.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+            for path, body in (
+                    ("/api/hub/lease", {"node_id": "other-node"}),
+                    ("/api/hub/heartbeat",
+                     {"node_id": "other-node", "lease_epoch": 1}),
+                    ("/api/hub/command",
+                     {"action": "send", "node_id": "other-node",
+                      "lease_epoch": 1, "session_id": "s1", "text": "x"})):
+                self.assertEqual(self.req("POST", path, body, op)[0], 403, path)
+            rows = h.db.execute(
+                "SELECT action,node_id,ok,detail FROM audit"
+                " ORDER BY rowid DESC LIMIT 3").fetchall()
+            self.assertEqual(
+                h.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0],
+                before + 3)
+            self.assertEqual([r[0] for r in reversed(rows)],
+                             ["lease", "heartbeat", "send"])
+            self.assertTrue(all(r[1] == "other-node" and r[2] == 0
+                                and "not bound" in r[3] for r in rows))
+            self.assertIsNone(h.db.execute(
+                "SELECT 1 FROM nodes WHERE node_id='other-node'").fetchone())
+        finally:
+            del os.environ["ORBITAL_NODE_ID"]
 
 def good_acp(**kw):
     now = int(time.time())
