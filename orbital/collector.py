@@ -121,10 +121,12 @@ def queue_snapshot(now=None):
     for j in jobs:
         st = j.get("status")
         counts[st] = counts.get(st, 0) + 1
-        if st in ("running", "suspect"):
-            if j.get("external_lane"): external += 1
-            else: native += 1
-    order = {"running": 0, "suspect": 1, "queued": 2, "done": 3, "failed": 4, "cancelled": 5}
+        if st == "external" or (st in ("running", "suspect")
+                                 and j.get("external_lane")):
+            external += 1
+        elif st in ("running", "suspect"):
+            native += 1
+    order = {"running": 0, "external": 0, "suspect": 1, "queued": 2, "done": 3, "failed": 4, "cancelled": 5}
     for j in sorted(jobs, key=lambda x: (order.get(x.get("status"), 9),
                                          x.get("priority") if type(x.get("priority")) is int else 9,
                                          -_int(x.get("created"))))[:50]:
@@ -136,7 +138,7 @@ def queue_snapshot(now=None):
              "created": _int(j.get("created")), "attempts": _int(j.get("attempts")),
              "dispatcher": j.get("owner_dispatcher") if isinstance(j.get("owner_dispatcher"), str) else None,
              "lease_until": _int(j.get("lease_until"))}
-        if j.get("status") == "running" and o["lease_until"]:
+        if j.get("status") in ("running", "external") and o["lease_until"]:
             # lease = last heartbeat + 1800s in queue.py
             o["heartbeat_age_s"] = max(0, producer_ts - (o["lease_until"] - 1800))
         if j.get("result"):
@@ -153,7 +155,7 @@ def queue_snapshot(now=None):
         load1, avail, tmp = 0, 0, 0
     level = 2 if (load1 > 20 or avail < 1 or tmp > 95) else 1 if (load1 > 12 or avail < 1.5 or tmp > 85) else 0
     return {"collected_at": producer_ts,
-            "counts": {k: counts.get(k, 0) for k in ("queued", "running", "suspect", "done", "failed", "cancelled")},
+            "counts": {k: counts.get(k, 0) for k in ("queued", "running", "external", "suspect", "done", "failed", "cancelled")},
             "capacity": {"native_used": native, "external_used": external, "slots_used": native,
                          "max_running": 6, "external_cap": 4, "worker_cap": 4,
                          "watcher_cap": 1, "reserve_cap": 1},

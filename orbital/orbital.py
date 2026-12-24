@@ -246,7 +246,7 @@ def feed():
     d["state"] = feed_state(d)
     return d
 
-QSTATUSES = {"queued", "running", "suspect", "done", "failed", "cancelled"}
+QSTATUSES = {"queued", "running", "external", "suspect", "done", "failed", "cancelled"}
 QCATEGORIES = {"worker", "watcher", "reserve"}
 def _qi(v, lo=0, hi=10**12):
     return type(v) is int and lo <= v <= hi
@@ -1313,7 +1313,10 @@ class H(BaseHTTPRequestHandler):
                             OPERATOR_ID,
                             {"lease": "lease", "heartbeat": "heartbeat"}.get(
                                 self.path.rsplit("/", 1)[1],
-                                d.get("action") if isinstance(d, dict) else None),
+                                d.get("action") if isinstance(d, dict)
+                                and d.get("action") in (
+                                    "start", "send", "status", "stop",
+                                    "resume") else "command"),
                             d.get("node_id") if isinstance(d, dict) else None,
                             d.get("session_id") if isinstance(d, dict) else None,
                             d.get("lease_epoch") if isinstance(d, dict) else None,

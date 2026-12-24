@@ -225,6 +225,16 @@ class HubTest(unittest.TestCase):
         hub.command("h", "send", "pi-laptop", 1, "s1", "after")  # free again
         self.assertEqual(calls.count("send"), 2)
 
+    def test_heartbeat_unknown_node_audited_404(self):
+        with self.assertRaises(HubError) as e:
+            self.hub.heartbeat("pi-laptop", "h", 1)
+        self.assertEqual(e.exception.code, 404)
+        rows = self.hub.db.execute(
+            "SELECT action,node_id,ok,detail FROM audit").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(tuple(rows[0]),
+                         ("heartbeat", "pi-laptop", 0, "unknown node"))
+
     def test_lease_expiry_during_adapter_wait_discards_result(self):
         # Fake clock, no takeover/epoch change: expiry alone fences commit.
         def slow(action, node, sid, text, epoch=None, op_id=None):

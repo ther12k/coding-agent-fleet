@@ -233,8 +233,19 @@ class Hub:
                 self.db.rollback(); raise
 
     def _heartbeat_txn(self, node_id, holder, epoch):
-            row = self._node(node_id)
+            try:
+                row = self._node(node_id)
+            except HubError:
+                row = None
             if row is None:
+                # Contract: unknown-node rejections are audited too.
+                safe_node = node_id if isinstance(node_id, str) \
+                    and NODE_RE.fullmatch(node_id) else None
+                safe_epoch = epoch if type(epoch) is int \
+                    and 1 <= epoch < 2**63 else None
+                self._audit(str(holder)[:64], "heartbeat", safe_node,
+                            None, safe_epoch, False, "unknown node")
+                self.db.commit()
                 raise HubError(404, "unknown node")
             if row["holder"] != holder or row["lease_epoch"] != epoch:
                 self._audit(holder, "heartbeat", node_id, None, epoch,

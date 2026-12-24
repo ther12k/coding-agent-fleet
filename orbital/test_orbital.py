@@ -429,6 +429,32 @@ class QueueStaleProducer(unittest.TestCase):
         finally:
             del os.environ["ORBITAL_QUEUE_STATE"]; os.unlink(path)
 
+class QueueExternalStatus(unittest.TestCase):
+    def test_external_assignment_roundtrip_not_ignored(self):
+        import tempfile as tf
+        now = int(time.time())
+        with tf.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"collected_at": now, "jobs": [
+                {"id": "j1", "dedupe": "d", "owner_thread": "o",
+                 "priority": 1, "category": "worker", "title": "T",
+                 "status": "external", "external_lane": "dot",
+                 "created": 1, "attempts": 1,
+                 "owner_dispatcher": "disp",
+                 "lease_until": now + 900}]}, f)
+            path = f.name
+        os.environ["ORBITAL_QUEUE_STATE"] = path
+        try:
+            q = collector.queue_snapshot(now=now)
+        finally:
+            del os.environ["ORBITAL_QUEUE_STATE"]; os.unlink(path)
+        self.assertEqual(q["counts"]["external"], 1)
+        self.assertEqual(q["capacity"]["external_used"], 1)
+        self.assertEqual(q["capacity"]["native_used"], 0)
+        v = orbital.validate_queue(q, now=now)
+        self.assertIsNotNone(v)  # hook must not ignore whole snapshot
+        self.assertEqual(v["jobs"][0]["status"], "external")
+        self.assertEqual(v["counts"]["external"], 1)
+
 class QueueHttp(HttpAuthDecision):
     def test_queue_auth_and_hook_roundtrip(self):
         code, _ = self.req("GET", "/api/queue")
@@ -716,16 +742,21 @@ class HubReconcileRoute(unittest.TestCase):
                      {"node_id": "other-node", "lease_epoch": 1}),
                     ("/api/hub/command",
                      {"action": "send", "node_id": "other-node",
+                      "lease_epoch": 1, "session_id": "s1", "text": "x"}),
+                    ("/api/hub/command",
+                     {"action": "lease", "node_id": "other-node",
                       "lease_epoch": 1, "session_id": "s1", "text": "x"})):
                 self.assertEqual(self.req("POST", path, body, op)[0], 403, path)
             rows = h.db.execute(
                 "SELECT action,node_id,ok,detail FROM audit"
-                " ORDER BY rowid DESC LIMIT 3").fetchall()
+                " ORDER BY rowid DESC LIMIT 4").fetchall()
             self.assertEqual(
                 h.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0],
-                before + 3)
+                before + 4)
+            # Invalid command action "lease" audits as "command",
+            # never impersonating a lease-route entry.
             self.assertEqual([r[0] for r in reversed(rows)],
-                             ["lease", "heartbeat", "send"])
+                             ["lease", "heartbeat", "send", "command"])
             self.assertTrue(all(r[1] == "other-node" and r[2] == 0
                                 and "not bound" in r[3] for r in rows))
             self.assertIsNone(h.db.execute(
