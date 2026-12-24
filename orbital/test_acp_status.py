@@ -550,6 +550,32 @@ class AcpStatusHttp(unittest.TestCase):
             self.assertEqual([row["id"] for row in view["sessions"]], ["sol-test"])
             self.assertFalse(view["sessions"][0]["capabilities"]["cancel"])
 
+    def test_pre_boundary_legacy_snapshot_upgrade_keeps_guard(self):
+        base = int(time.time()) - 120
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "acp.json")
+            # Persisted by main before _legacy_boundary existed.
+            path.write_text(json.dumps(
+                {"collected_at": base + 30, "sessions": []}))
+            legacy = orbital.validate_acp(
+                {"collected_at": base + 26, "sessions": [
+                    {"id": "sol-test", "label": "sol-test", "adapter": "pi",
+                     "state": "running",
+                     "capabilities": {**dict.fromkeys(orbital.ACP_CAPS, False),
+                                      "cancel": True},
+                     "transcript": [], "pending_permissions": []}]})
+            v1 = orbital.validate_acp(
+                {"schema_version": 1, "collected_at": base + 25, "sessions": [
+                    {"id": "sol-test", "label": "sol-test", "adapter": "pi",
+                     "observed_at": base + 25, "vm_status": vm_status()}]})
+            with patch.object(orbital, "ACP", str(path)):
+                self.assertIsNone(orbital._acp_merge(legacy))
+                out = orbital._acp_merge(v1)
+                self.assertIsNotNone(out)
+                self.assertEqual(out["_legacy_boundary"], base + 30)
+                path.write_text(json.dumps(out))
+                self.assertIsNone(orbital._acp_merge(legacy))
+
     def test_tombstone_cap_keeps_just_departed_ids(self):
         base = int(time.time()) - 120
         stored = {"source": "REAL-ACP", "schema_version": 1,

@@ -616,7 +616,11 @@ def _acp_merge(incoming):
     tomb = {k: v for k, v in raw_tomb.items()
             if isinstance(k, str) and _qi(v)} if isinstance(raw_tomb, dict) else {}
     boundary = current.get("_legacy_boundary")
-    boundary = boundary if _qi(boundary) else -1
+    if not _qi(boundary):
+        # Upgrade path: a legacy snapshot persisted before the boundary
+        # field existed carries its envelope as the boundary.
+        boundary = current["collected_at"] \
+            if "schema_version" not in current else -1
     if "schema_version" not in incoming:
         # Guard legacy writes by the last accepted legacy replacement
         # boundary too: a never-seen v1 row admitted below it must not
