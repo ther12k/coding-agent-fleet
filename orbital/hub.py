@@ -12,12 +12,33 @@ Contract (Slice0, see EXECUTOR-CONTRACT.md):
 - Every accepted/rejected command appends an audit row (no secrets).
 Stdlib only. Executor stays OFF unless ORBITAL_EXECUTOR=1 (orbital.py).
 """
-import inspect, json, os, re, sqlite3, threading, time, uuid
+import hashlib, hmac, inspect, json, os, re, secrets, sqlite3, threading, time, uuid
 
 STALL_AFTER = 30  # seconds without heartbeat -> STALLED
 NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 ACTIONS = {"start", "send", "status", "stop", "resume"}
+IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$")
+STEER_ID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+DEEP_LINK_RE = re.compile(r"^[A-Za-z0-9_-]{22,64}$")
+STEER_TERMINAL = {"ACKED", "CANCELLED", "EXPIRED"}
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def _ulid(now_s):
+    """Time-ordered opaque id (ULID shape): 48-bit ms + 80-bit random."""
+    ms = int(now_s * 1000) & ((1 << 48) - 1)
+    out = []
+    for shift in range(45, -1, -5):
+        out.append(_CROCKFORD[(ms >> shift) & 31])
+    rand = secrets.randbits(80)
+    for shift in range(75, -1, -5):
+        out.append(_CROCKFORD[(rand >> shift) & 31])
+    return "".join(out)
+
+
+def _sha256(s):
+    return hashlib.sha256(s.encode()).hexdigest()
 
 
 class AdapterUnknown(Exception):
@@ -131,6 +152,25 @@ class Hub:
               actor TEXT NOT NULL, action TEXT NOT NULL, node_id TEXT,
               session_id TEXT, lease_epoch INTEGER, ok INTEGER NOT NULL,
               detail TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS steer_inbox(
+              id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+              payload_hash TEXT NOT NULL, session_id TEXT NOT NULL,
+              node_id TEXT NOT NULL, text TEXT NOT NULL,
+              status TEXT NOT NULL, kill_switch_gen INTEGER NOT NULL,
+              created_at REAL NOT NULL, expires_at REAL NOT NULL,
+              claimed_by TEXT, claimed_epoch INTEGER,
+              delivered_at REAL, acked_at REAL, updated_at REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS steer_inbox_node_status
+              ON steer_inbox(node_id, status, id);
+            CREATE TABLE IF NOT EXISTS kill_switch(
+              id INTEGER PRIMARY KEY CHECK(id=1), gen INTEGER NOT NULL);
+            INSERT OR IGNORE INTO kill_switch(id, gen) VALUES(1, 1);
+            CREATE TABLE IF NOT EXISTS deep_links(
+              id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+              created_at REAL NOT NULL, expires_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS operator_sessions(
+              token_hash TEXT PRIMARY KEY, csrf_hash TEXT NOT NULL,
+              created_at REAL NOT NULL, expires_at REAL NOT NULL);
             """.split(";"):
                 if stmt.strip():
                     self.db.execute(stmt)
@@ -752,6 +792,449 @@ class Hub:
             # No finally delete: retain=False only after the success
             # commit or rejection cleanup already deleted the marker
             # atomically; a redundant write could mask the 502.
+
+    # --- Durable steer inbox (slice1, executor OFF, zero outbound) ---
+    # Steer rows are durable intent only: enqueue/claim/deliver/ack
+    # NEVER call the adapter. Delivery to a live executor is a later
+    # slice; claim/deliver/ack here only move the receipt state under
+    # the same lease fencing as commands.
+
+    def _kill_gen(self):
+        return self.db.execute(
+            "SELECT gen FROM kill_switch WHERE id=1").fetchone()[0]
+
+    def _steer_receipt(self, row, deduped=False, with_text=True):
+        out = {"id": row["id"], "session_id": row["session_id"],
+               "node_id": row["node_id"], "status": row["status"],
+               "kill_switch_gen": row["kill_switch_gen"],
+               "created_at": row["created_at"],
+               "expires_at": row["expires_at"],
+               "claimed_epoch": row["claimed_epoch"],
+               "delivered_at": row["delivered_at"],
+               "acked_at": row["acked_at"], "deduped": deduped}
+        if with_text:
+            out["text"] = row["text"]
+        return out
+
+    def _session_owner(self, session_id):
+        row = self.db.execute(
+            "SELECT node_id FROM sessions WHERE session_id=?",
+            (session_id,)).fetchone()
+        return row[0] if row else None
+
+    def _steer_sweep(self, row, t):
+        """Caller holds BEGIN IMMEDIATE. Lazily fence a live row whose
+        TTL passed, whose kill-switch generation is stale, or whose
+        session is now bound to another node; returns the (possibly
+        updated) row. Terminal rows never move. Unknown session =
+        parked intent (allowed at enqueue), ownership rechecked at
+        every step so a later binding to another node fences it
+        before any DELIVERED/ACKED receipt can be minted."""
+        if row["status"] in STEER_TERMINAL or row["status"] == "DELIVERED":
+            return row
+        owner = self._session_owner(row["session_id"])
+        if t >= row["expires_at"]:
+            status, detail = "EXPIRED", "steer expired (TTL)"
+        elif row["kill_switch_gen"] != self._kill_gen():
+            status, detail = "CANCELLED", "steer fenced by kill-switch gen"
+        elif owner is not None and owner != row["node_id"]:
+            status, detail = "CANCELLED", \
+                "steer fenced: session bound to another node"
+        else:
+            return row
+        self.db.execute(
+            "UPDATE steer_inbox SET status=?, updated_at=? WHERE id=?"
+            " AND status IN ('QUEUED','CLAIMED')", (status, t, row["id"]))
+        self._audit("system", "steer_sweep", row["node_id"],
+                    row["session_id"], row["claimed_epoch"], False,
+                    f"{detail} {row['id']}")
+        return self.db.execute("SELECT * FROM steer_inbox WHERE id=?",
+                               (row["id"],)).fetchone()
+
+    def _steer_validate(self, actor, session_id, node_id, text,
+                        idempotency_key, ttl_s):
+        if not isinstance(actor, str) or not actor.strip():
+            raise HubError(400, "bad actor")
+        if not isinstance(session_id, str) \
+                or not SESSION_RE.fullmatch(session_id):
+            raise HubError(400, "bad session_id")
+        if not isinstance(node_id, str) or not NODE_RE.fullmatch(node_id):
+            raise HubError(400, "bad node_id")
+        if not isinstance(text, str) or not text.strip() \
+                or len(text) > 4000:
+            raise HubError(400, "bad steer text")
+        if not isinstance(idempotency_key, str) \
+                or not IDEMPOTENCY_RE.fullmatch(idempotency_key):
+            raise HubError(400, "bad idempotency key")
+        if type(ttl_s) not in (int, float) or not (30 <= ttl_s <= 86400):
+            raise HubError(400, "bad ttl_s")
+
+    def enqueue_steer(self, actor, session_id, node_id, text,
+                      idempotency_key, ttl_s=900):
+        self._steer_validate(actor, session_id, node_id, text,
+                              idempotency_key, ttl_s)
+        payload_hash = _sha256(json.dumps(
+            [session_id, node_id, text, ttl_s], separators=(",", ":")))
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                t = self.now()
+                row = self.db.execute(
+                    "SELECT * FROM steer_inbox WHERE idempotency_key=?",
+                    (idempotency_key,)).fetchone()
+                if row is not None:
+                    if row["payload_hash"] != payload_hash:
+                        self._audit(actor, "steer_enqueue", node_id,
+                                    session_id, None, False,
+                                    "idempotency key payload conflict")
+                        self.db.commit()
+                        raise HubError(
+                            409, "idempotency key reused with "
+                            "different payload")
+                    row = self._steer_sweep(row, t)
+                    self.db.commit()
+                    return self._steer_receipt(row, deduped=True)
+                owner = self._session_owner(session_id)
+                if owner is not None and owner != node_id:
+                    self._audit(actor, "steer_enqueue", node_id,
+                                session_id, None, False,
+                                "session bound to another node")
+                    self.db.commit()
+                    raise HubError(409, "session belongs to another node")
+                sid = _ulid(t)
+                self.db.execute(
+                    "INSERT INTO steer_inbox VALUES"
+                    "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, idempotency_key, payload_hash, session_id,
+                     node_id, text, "QUEUED", self._kill_gen(), t,
+                     t + ttl_s, None, None, None, None, t))
+                self._audit(actor, "steer_enqueue", node_id, session_id,
+                            None, True, f"queued {sid}")
+                row = self.db.execute(
+                    "SELECT * FROM steer_inbox WHERE id=?",
+                    (sid,)).fetchone()
+                self.db.commit()
+                return self._steer_receipt(row)
+            except Exception:
+                self.db.rollback(); raise
+
+    def _lease_fence(self, actor, action, node_id, holder, epoch):
+        """Caller holds BEGIN IMMEDIATE; same fencing as _admit.
+        Returns node row or audits+commits+raises."""
+        def fail(code, msg):
+            self._audit(actor, action, node_id, None,
+                        epoch if type(epoch) is int else None, False, msg)
+            self.db.commit()
+            raise HubError(code, msg)
+        if not isinstance(node_id, str) or not NODE_RE.fullmatch(node_id):
+            fail(400, "bad node_id")
+        if not isinstance(holder, str) or not holder:
+            fail(400, "bad holder")
+        if type(epoch) is not int or not (1 <= epoch < 2**63):
+            fail(400, "bad lease_epoch")
+        row = self._node(node_id)
+        if row is None:
+            fail(404, "unknown node")
+        if row["holder"] != holder or row["lease_epoch"] != epoch:
+            fail(409, "fenced: stale lease_epoch")
+        if self.now() - row["heartbeat_at"] > STALL_AFTER:
+            fail(503, "node STALLED: heartbeat older than 30s")
+        return row
+
+    def claim_steer(self, actor, node_id, holder, epoch):
+        """Oldest QUEUED steer for the node under current lease, or
+        None. Expired/stale-gen rows are fenced, never delivered."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self._lease_fence(actor, "steer_claim", node_id, holder,
+                                  epoch)
+                t = self.now()
+                # Parked (unknown-session) rows stay QUEUED until the
+                # session is bound to this node: claim skips them
+                # without starving later eligible steers, TTL/kill/
+                # wrong-owner sweep still applies. No DELIVERED/ACKED
+                # receipt is ever minted for an unbound session.
+                for cand in self.db.execute(
+                        "SELECT * FROM steer_inbox WHERE node_id=?"
+                        " AND status='QUEUED'"
+                        " ORDER BY created_at, rowid",
+                        (node_id,)).fetchall():
+                    row = self._steer_sweep(cand, t)
+                    if row["status"] != "QUEUED":
+                        continue
+                    if self._session_owner(row["session_id"]) != node_id:
+                        continue
+                    self.db.execute(
+                        "UPDATE steer_inbox SET status='CLAIMED',"
+                        " claimed_by=?, claimed_epoch=?, updated_at=?"
+                        " WHERE id=? AND status='QUEUED'",
+                        (holder, epoch, t, row["id"]))
+                    self._audit(actor, "steer_claim", node_id,
+                                row["session_id"], epoch, True,
+                                f"claimed {row['id']}")
+                    row = self.db.execute(
+                        "SELECT * FROM steer_inbox WHERE id=?",
+                        (row["id"],)).fetchone()
+                    self.db.commit()
+                    return self._steer_receipt(row)
+                self.db.commit()
+                return None
+            except Exception:
+                self.db.rollback(); raise
+
+    def _steer_transition(self, actor, steer_id, node_id, holder, epoch,
+                          from_status, to_status, action):
+        if not isinstance(steer_id, str) \
+                or not STEER_ID_RE.fullmatch(steer_id):
+            raise HubError(400, "bad steer id")
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self._lease_fence(actor, action, node_id, holder, epoch)
+                row = self.db.execute(
+                    "SELECT * FROM steer_inbox WHERE id=?",
+                    (steer_id,)).fetchone()
+                if row is None:
+                    self._audit(actor, action, node_id, None, epoch,
+                                False, "unknown steer")
+                    self.db.commit()
+                    raise HubError(404, "unknown steer")
+                t = self.now()
+                row = self._steer_sweep(row, t)
+                def fail(code, msg):
+                    self._audit(actor, action, row["node_id"],
+                                row["session_id"], epoch, False, msg)
+                    self.db.commit()
+                    raise HubError(code, msg)
+                if row["node_id"] != node_id:
+                    fail(409, "steer belongs to another node")
+                owner = self._session_owner(row["session_id"])
+                if owner != node_id:
+                    fail(409, "session not bound to this node")
+                if row["status"] != from_status:
+                    fail(409, f"steer is {row['status']}, "
+                              f"expected {from_status}")
+                if row["claimed_by"] != holder \
+                        or row["claimed_epoch"] != epoch:
+                    fail(409, "fenced: not the claiming lease")
+                stamp = {"DELIVERED": "delivered_at",
+                         "ACKED": "acked_at"}[to_status]
+                self.db.execute(
+                    f"UPDATE steer_inbox SET status=?, {stamp}=?,"
+                    " updated_at=? WHERE id=? AND status=?",
+                    (to_status, t, t, steer_id, from_status))
+                self._audit(actor, action, node_id, row["session_id"],
+                            epoch, True, f"{to_status.lower()} {steer_id}")
+                row = self.db.execute(
+                    "SELECT * FROM steer_inbox WHERE id=?",
+                    (steer_id,)).fetchone()
+                self.db.commit()
+                return self._steer_receipt(row)
+            except Exception:
+                self.db.rollback(); raise
+
+    def mark_steer_delivered(self, actor, steer_id, node_id, holder,
+                             epoch):
+        return self._steer_transition(actor, steer_id, node_id, holder,
+                                      epoch, "CLAIMED", "DELIVERED",
+                                      "steer_deliver")
+
+    def ack_steer(self, actor, steer_id, node_id, holder, epoch):
+        return self._steer_transition(actor, steer_id, node_id, holder,
+                                      epoch, "DELIVERED", "ACKED",
+                                      "steer_ack")
+
+    def cancel_steer(self, actor, steer_id):
+        if not isinstance(actor, str) or not actor.strip():
+            raise HubError(400, "bad actor")
+        if not isinstance(steer_id, str) \
+                or not STEER_ID_RE.fullmatch(steer_id):
+            raise HubError(400, "bad steer id")
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.db.execute(
+                    "SELECT * FROM steer_inbox WHERE id=?",
+                    (steer_id,)).fetchone()
+                if row is None:
+                    self.db.rollback()
+                    raise HubError(404, "unknown steer")
+                t = self.now()
+                row = self._steer_sweep(row, t)
+                if row["status"] not in ("QUEUED", "CLAIMED"):
+                    self._audit(actor, "steer_cancel", row["node_id"],
+                                row["session_id"], row["claimed_epoch"],
+                                False, f"steer is {row['status']}")
+                    self.db.commit()
+                    raise HubError(409, f"steer is {row['status']}, "
+                                        "cannot cancel")
+                self.db.execute(
+                    "UPDATE steer_inbox SET status='CANCELLED',"
+                    " updated_at=? WHERE id=?", (t, steer_id))
+                self._audit(actor, "steer_cancel", row["node_id"],
+                            row["session_id"], row["claimed_epoch"], True,
+                            f"cancelled {steer_id}")
+                row = self.db.execute(
+                    "SELECT * FROM steer_inbox WHERE id=?",
+                    (steer_id,)).fetchone()
+                self.db.commit()
+                return self._steer_receipt(row)
+            except Exception:
+                self.db.rollback(); raise
+
+    def bump_kill_switch(self, actor):
+        """Fence every not-yet-delivered steer: gen increments and
+        QUEUED/CLAIMED rows from older gens are CANCELLED atomically,
+        so a stale steer can never be claimed after the bump."""
+        if not isinstance(actor, str) or not actor.strip():
+            raise HubError(400, "bad actor")
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                t = self.now()
+                self.db.execute(
+                    "UPDATE kill_switch SET gen=gen+1 WHERE id=1")
+                gen = self._kill_gen()
+                cur = self.db.execute(
+                    "UPDATE steer_inbox SET status='CANCELLED',"
+                    " updated_at=? WHERE status IN ('QUEUED','CLAIMED')"
+                    " AND kill_switch_gen<?", (t, gen))
+                self._audit(actor, "steer_kill", None, None, None, True,
+                            f"kill_switch_gen={gen} "
+                            f"cancelled={cur.rowcount}")
+                self.db.commit()
+                return {"kill_switch_gen": gen,
+                        "cancelled": cur.rowcount}
+            except Exception:
+                self.db.rollback(); raise
+
+    def get_steer(self, steer_id):
+        if not isinstance(steer_id, str) \
+                or not STEER_ID_RE.fullmatch(steer_id):
+            raise HubError(400, "bad steer id")
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.db.execute(
+                    "SELECT * FROM steer_inbox WHERE id=?",
+                    (steer_id,)).fetchone()
+                if row is None:
+                    self.db.rollback()
+                    raise HubError(404, "unknown steer")
+                row = self._steer_sweep(row, self.now())
+                self.db.commit()
+                return self._steer_receipt(row)
+            except Exception:
+                self.db.rollback(); raise
+
+    def list_steers(self, session_id=None, node_id=None, limit=50):
+        limit = max(1, min(int(limit), 200))
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                t = self.now()
+                for row in self.db.execute(
+                        "SELECT * FROM steer_inbox WHERE status IN"
+                        " ('QUEUED','CLAIMED')").fetchall():
+                    self._steer_sweep(row, t)
+                q = "SELECT * FROM steer_inbox WHERE 1=1"
+                args = []
+                if session_id is not None:
+                    q += " AND session_id=?"; args.append(session_id)
+                if node_id is not None:
+                    q += " AND node_id=?"; args.append(node_id)
+                rows = self.db.execute(
+                    q + " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    args + [limit]).fetchall()
+                self.db.commit()
+                return [self._steer_receipt(r, with_text=False)
+                        for r in rows]
+            except Exception:
+                self.db.rollback(); raise
+
+    # --- Opaque deep links (id is a locator, never auth) ---
+    def create_deep_link(self, actor, session_id, ttl_s=604800):
+        if not isinstance(actor, str) or not actor.strip():
+            raise HubError(400, "bad actor")
+        if not isinstance(session_id, str) \
+                or not SESSION_RE.fullmatch(session_id):
+            raise HubError(400, "bad session_id")
+        if type(ttl_s) not in (int, float) \
+                or not (60 <= ttl_s <= 2592000):
+            raise HubError(400, "bad ttl_s")
+        link_id = secrets.token_urlsafe(24)
+        with self.lock, self.db:
+            t = self.now()
+            self.db.execute("INSERT INTO deep_links VALUES(?,?,?,?)",
+                            (link_id, session_id, t, t + ttl_s))
+            self._audit(actor, "deep_link_create", None, session_id,
+                        None, True, "deep link created")
+        return {"id": link_id, "url": f"/s/{link_id}",
+                "session_id": session_id, "expires_at": t + ttl_s}
+
+    def resolve_deep_link(self, link_id):
+        if not isinstance(link_id, str) \
+                or not DEEP_LINK_RE.fullmatch(link_id):
+            return None
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM deep_links WHERE id=?",
+                (link_id,)).fetchone()
+            if row is None:
+                return None
+            if self.now() >= row["expires_at"]:
+                self.db.execute("DELETE FROM deep_links WHERE id=?",
+                                (link_id,))
+                return None
+            return row["session_id"]
+
+    # --- Operator cookie sessions (hashes only at rest) ---
+    def create_operator_session(self, ttl_s=43200):
+        if type(ttl_s) not in (int, float) \
+                or not (60 <= ttl_s <= 604800):
+            raise HubError(400, "bad ttl_s")
+        token = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
+        with self.lock, self.db:
+            t = self.now()
+            self.db.execute(
+                "INSERT INTO operator_sessions VALUES(?,?,?,?)",
+                (_sha256(token), _sha256(csrf), t, t + ttl_s))
+        return {"token": token, "csrf": csrf, "expires_at": t + ttl_s,
+                "max_age": int(ttl_s)}
+
+    def validate_operator_session(self, token):
+        if not isinstance(token, str) or not token:
+            return None
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM operator_sessions WHERE token_hash=?",
+                (_sha256(token),)).fetchone()
+            if row is None:
+                return None
+            if self.now() >= row["expires_at"]:
+                self.db.execute(
+                    "DELETE FROM operator_sessions WHERE token_hash=?",
+                    (_sha256(token),))
+                return None
+            return {"csrf_hash": row["csrf_hash"],
+                    "expires_at": row["expires_at"]}
+
+    def verify_operator_csrf(self, token, csrf):
+        sess = self.validate_operator_session(token)
+        return bool(sess and isinstance(csrf, str) and csrf
+                    and hmac.compare_digest(_sha256(csrf),
+                                            sess["csrf_hash"]))
+
+    def revoke_operator_session(self, token):
+        if not isinstance(token, str) or not token:
+            return False
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "DELETE FROM operator_sessions WHERE token_hash=?",
+                (_sha256(token),))
+            return cur.rowcount == 1
 
     def audit_tail(self, limit=50):
         with self.lock:

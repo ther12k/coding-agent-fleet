@@ -6,6 +6,7 @@ separate Bearer ORBITAL_HOOK_TOKEN. Decisions record-only, bound to the
 server-held fresh approval (full SHA+diff), deduped, atomically persisted."""
 import collections, hashlib, hmac, json, os, re, threading, time, subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, quote
 PORT = int(os.environ.get("ORBITAL_PORT", "3020"))
 START = time.time()
 EVENTS = collections.deque(maxlen=50)
@@ -1113,6 +1114,9 @@ body{padding-bottom:84px}
 #left{position:fixed;inset:0 auto 0 0;width:min(300px,86vw);z-index:40;transform:translateX(-105%);transition:transform .2s;border-radius:0;overflow:auto;box-shadow:var(--shadow)}
 #left.open{transform:none}.scrim.open{display:block;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:39}
 .tool,.diff{margin-left:0}.approval{position:sticky;bottom:8px;z-index:10}header{padding:8px}}
+@media(max-width:430px){body{min-height:100dvh;padding-bottom:calc(96px + env(safe-area-inset-bottom))}
+.approval{bottom:calc(8px + env(safe-area-inset-bottom));max-height:45dvh;overflow:auto}
+#floatMailbox{bottom:calc(16px + env(safe-area-inset-bottom))}}
 </style></head><body>
 <header><button id="menuBtn" aria-label="Menu project" aria-expanded="false" aria-controls="left">☰</button>
 <div class="logo"><div class="orbit" aria-hidden="true"><i></i></div><h1>ORBITAL<small>CONSOLE · ORACLE</small></h1></div>
@@ -1300,18 +1304,23 @@ try{const r=await authFetch('/api/mailbox/compose',{method:'POST',headers:{'Cont
 const d=await r.json();if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
 $('mbNote').textContent='Terkirim via backend mailbox: '+(d.id||'ok');$('mbBody').value='';loadMailbox()}
 catch(e){$('mbNote').textContent='× Gagal kirim: '+e.message}};
-let acpCache=null,acpSel=null;
+let acpCache=null;
+const hashSession=()=>{if(typeof location==='undefined')return null;const m=location.hash.match(/^#session=([A-Za-z0-9_.%-]{1,128})$/);try{return m?decodeURIComponent(m[1]):null}catch(e){return null}};
+let acpHashWanted=hashSession(),acpSel=acpHashWanted;
+const acpSelect=(ss,wanted,current)=>{if(wanted)return ss.some(s=>s.id===wanted)?wanted:null;if(ss.length&&!ss.some(s=>s.id===current))return ss[0].id;return current};
+if(typeof addEventListener!=='undefined')addEventListener('hashchange',()=>{acpHashWanted=hashSession();if(acpHashWanted)acpSel=acpHashWanted;renderAcp()});
 const acpSess=()=>((acpCache&&acpCache.sessions)||[]).find(s=>s.id===acpSel)||null;
 function renderAcp(){const a=acpCache;if(!a)return;
 $('acpState').textContent=(a.state||'OFFLINE')+(a.as_of?' · '+new Date(a.as_of*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
-const ss=a.sessions||[];if(ss.length&&!ss.some(s=>s.id===acpSel))acpSel=ss[0].id;
-$('acpRail').innerHTML=ss.length?ss.map(s=>`<button class="acpsess ${s.id===acpSel?'sel':''}" role="option" aria-selected="${s.id===acpSel}" data-acp="${esc(s.id)}"><b>${esc(s.label)}</b><small>${esc(s.adapter||'acp')} · ${esc(s.state)}${s.pending_permissions.length?' · ⚠ '+s.pending_permissions.length+' permission':''}</small></button>`).join('')
-:'<div class="empty"><b>Tidak ada session ACP</b>Session daemon tampil saat collector mengirim snapshot.</div>';
-document.querySelectorAll('[data-acp]').forEach(b=>b.onclick=()=>{acpSel=b.dataset.acp;renderAcp()});
+const ss=a.sessions||[];
+acpSel=acpSelect(ss,acpHashWanted,acpSel);
+$('acpRail').innerHTML=((acpHashWanted&&acpSel===null)?'<div class="empty"><b>Session deep-link tidak ditemukan</b>Target link tidak ada di projection saat ini — tidak dialihkan ke session lain.</div>':'')+(ss.length?ss.map(s=>`<button class="acpsess ${s.id===acpSel?'sel':''}" role="option" aria-selected="${s.id===acpSel}" data-acp="${esc(s.id)}"><b>${esc(s.label)}</b><small>${esc(s.adapter||'acp')} · ${esc(s.state)}${s.pending_permissions.length?' · ⚠ '+s.pending_permissions.length+' permission':''}</small></button>`).join('')
+:((acpHashWanted&&acpSel===null)?'':'<div class="empty"><b>Tidak ada session ACP</b>Session daemon tampil saat collector mengirim snapshot.</div>'));
+document.querySelectorAll('[data-acp]').forEach(b=>b.onclick=()=>{acpHashWanted=b.dataset.acp;acpSel=b.dataset.acp;if(typeof history!=='undefined')history.replaceState(null,'','#session='+encodeURIComponent(b.dataset.acp));renderAcp()});
 const s=acpSess(),live=!!a.backend_configured&&a.state==='FRESH',caps=s?s.capabilities:{};
 acpRenderDraft(s?s.id:null);
 $('acpTitle').textContent=s?s.label:'Session';
-$('acpSub').textContent=s?`${s.id} · ${s.adapter||'acp'} · ${s.state}`:'Pilih session di rail.';
+$('acpSub').textContent=s?`${s.id} · ${s.adapter||'acp'} · ${s.state}`:((acpHashWanted&&acpSel===null)?'Deep-link target tidak ditemukan — pilih session manual di rail.':'Pilih session di rail.');
 $('acpCaps').innerHTML=s?['steer','interrupt','cancel','permission'].map(k=>`<span class="chip">${k}: ${caps[k]?'ya':'tidak'}</span>`).join(''):'';
 const tr=s?s.transcript||[]:[];
 $('acpTranscript').innerHTML=tr.length?tr.map(t=>`<div class="msg"><div class="avatar">◉</div><div class="bubble">${esc(t)}</div></div>`).join('')
@@ -1482,22 +1491,51 @@ class H(BaseHTTPRequestHandler):
     def setup(self):
         super().setup(); self.connection.settimeout(10)
     def log_message(self, *a): pass
-    def sendb(self, code, body, ct="application/json"):
+    def sendb(self, code, body, ct="application/json", headers=()):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code); self.send_header("Content-Type", ct)
         self.send_header("Content-Length", len(b))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        for k, v in headers:
+            self.send_header(k, v)
         self.end_headers(); self.wfile.write(b)
     def _operator(self):
         return _authed(self.headers.get("X-Orbital-Operator"), OPERATOR_TOKEN)
+    def _cookie_token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "orbital_operator":
+                return v
+        return ""
+    def _operator_read(self):
+        # GET projections: header token or cookie session (SameSite=
+        # Strict, read-only). Writes keep header token / CSRF rules.
+        return self._operator() or self._steer_auth()
+    def _steer_auth(self, write=False):
+        """Operator auth for steer/deep-link routes: header token, or
+        cookie session (ambient, so writes also need X-Orbital-CSRF).
+        Returns True/False; never accepts a token from the URL."""
+        if self._operator():
+            return True
+        token = self._cookie_token()
+        if not token:
+            return False
+        try:
+            h = hub()
+        except Exception:
+            return False
+        if write:
+            return h.verify_operator_csrf(
+                token, self.headers.get("X-Orbital-CSRF") or "")
+        return h.validate_operator_session(token) is not None
     def do_GET(self):
         if self.path == "/healthz":
             self.sendb(200, json.dumps({"ok": True, "executor": EXECUTOR_STATE}))
         elif self.path == "/":
             self.sendb(200, HTML, "text/html; charset=utf-8")
         elif self.path == "/api/hub/reconciliations":
-            if not self._operator():
+            if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
@@ -1508,7 +1546,7 @@ class H(BaseHTTPRequestHandler):
             except HubError as e:
                 self.sendb(e.code, json.dumps({"error": e.msg}))
         elif self.path.startswith("/api/hub/node/"):
-            if not self._operator():
+            if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
@@ -1518,9 +1556,39 @@ class H(BaseHTTPRequestHandler):
             except HubError as e:
                 self.sendb(e.code, json.dumps({"error": e.msg}))
         elif self.path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
-            if not self._operator():
+            if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             self.sendb(200, json.dumps(status() if self.path.endswith("status") else feed() if self.path.endswith("feed") else queue_projection() if self.path.endswith("queue") else acp_projection() if self.path.endswith("acp") else mailbox_projection()))
+        elif urlparse(self.path).path == "/api/steer" or \
+                urlparse(self.path).path.startswith("/api/steer/") or \
+                urlparse(self.path).path.startswith("/s/"):
+            # Durable inbox reads + opaque deep link: operator auth
+            # (header or cookie), id in URL is a locator, never auth.
+            if not self._steer_auth():
+                return self.sendb(401, '{"error":"operator auth required"}',
+                                  headers=(("Cache-Control", "no-store"),))
+            from hub import HubError
+            parsed = urlparse(self.path)
+            try:
+                if parsed.path.startswith("/s/"):
+                    sid = hub().resolve_deep_link(parsed.path[3:])
+                    if sid is None:
+                        return self.sendb(
+                            404, '{"error":"unknown deep link"}',
+                            headers=(("Cache-Control", "no-store"),))
+                    return self.sendb(
+                        302, b"", headers=(
+                            ("Location", "/#session=" + quote(sid)),
+                            ("Cache-Control", "no-store")))
+                if parsed.path == "/api/steer":
+                    q = parse_qs(parsed.query)
+                    return self.sendb(200, json.dumps({"steers": hub().list_steers(
+                        session_id=(q.get("session_id") or [None])[0],
+                        node_id=(q.get("node_id") or [None])[0])}))
+                return self.sendb(200, json.dumps(
+                    hub().get_steer(parsed.path.rsplit("/", 1)[1])))
+            except HubError as e:
+                return self.sendb(e.code, json.dumps({"error": e.msg}))
         else:
             self.sendb(404, '{"error":"not found"}')
     def do_POST(self):
@@ -1530,8 +1598,12 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/hook":
             if not _authed((self.headers.get("Authorization") or "").removeprefix("Bearer "), HOOK_TOKEN):
                 return self.sendb(401, '{"error":"unauthorized"}')
-        elif self.path in ("/api/decision", "/api/mailbox/compose", "/api/hub/lease", "/api/hub/heartbeat", "/api/hub/command", "/api/hub/reconcile", "/api/acp/action", "/api/acp/reconcile"):
+        elif self.path in ("/api/decision", "/api/mailbox/compose", "/api/hub/lease", "/api/hub/heartbeat", "/api/hub/command", "/api/hub/reconcile", "/api/acp/action", "/api/acp/reconcile", "/api/operator/session"):
             if not self._operator():
+                return self.sendb(401, '{"error":"operator auth required"}')
+        elif self.path == "/api/steer" or self.path.startswith("/api/steer/") \
+                or self.path in ("/api/deep-link", "/api/operator/logout"):
+            if not self._steer_auth(write=True):
                 return self.sendb(401, '{"error":"operator auth required"}')
         else:
             return self.sendb(404, '{"error":"not found"}')
@@ -1596,6 +1668,82 @@ class H(BaseHTTPRequestHandler):
                  "queue": q is not None, "mailbox": mb is not None,
                  "acp": acp is not None, "ignored": ignored}))
 
+        if self.path in ("/api/operator/session", "/api/operator/logout") \
+                or self.path == "/api/deep-link" \
+                or self.path == "/api/steer" \
+                or self.path.startswith("/api/steer/"):
+            # Steer inbox is durable intent only: enqueue/receipt/
+            # cancel/kill/deep-link work with executor OFF and make
+            # zero outbound calls. Claim/deliver/ack (node delivery
+            # state) stay 503 while executor is OFF.
+            from hub import HubError
+            try:
+                d = json.loads(raw) if raw else {}
+                if not isinstance(d, dict):
+                    return self.sendb(400, '{"error":"bad steer request"}')
+                h = hub()
+                if self.path == "/api/operator/session":
+                    sess = h.create_operator_session(
+                        d.get("ttl_s", 43200))
+                    cookie = (f"orbital_operator={sess['token']}; "
+                              f"HttpOnly; SameSite=Strict; Path=/; "
+                              f"Max-Age={sess['max_age']}")
+                    if _env("ORBITAL_COOKIE_SECURE") == "1":
+                        cookie += "; Secure"
+                    return self.sendb(200, json.dumps(
+                        {"csrf": sess["csrf"],
+                         "expires_at": sess["expires_at"]}),
+                        headers=(("Set-Cookie", cookie),
+                                 ("Cache-Control", "no-store")))
+                if self.path == "/api/operator/logout":
+                    h.revoke_operator_session(self._cookie_token())
+                    return self.sendb(200, '{"ok":true}', headers=(
+                        ("Set-Cookie", "orbital_operator=; HttpOnly; "
+                         "SameSite=Strict; Path=/; Max-Age=0"),
+                        ("Cache-Control", "no-store")))
+                if self.path == "/api/deep-link":
+                    return self.sendb(201, json.dumps(h.create_deep_link(
+                        OPERATOR_ID, d.get("session_id"),
+                        d.get("ttl_s", 604800))))
+                if self.path == "/api/steer":
+                    key = self.headers.get("Idempotency-Key") or ""
+                    out = h.enqueue_steer(
+                        OPERATOR_ID, d.get("session_id"),
+                        d.get("node_id"), d.get("text"), key,
+                        d.get("ttl_s", 900))
+                    return self.sendb(200 if out["deduped"] else 201,
+                                      json.dumps(out))
+                if self.path == "/api/steer/kill-switch":
+                    return self.sendb(200, json.dumps(
+                        h.bump_kill_switch(OPERATOR_ID)))
+                parts = self.path.split("/")  # ['',api,steer,id?,action]
+                action = parts[-1]
+                if action == "cancel" and len(parts) == 5:
+                    return self.sendb(200, json.dumps(
+                        h.cancel_steer(OPERATOR_ID, parts[3])))
+                if action in ("claim", "delivered", "ack"):
+                    if not EXECUTOR_ON:
+                        return self.sendb(503, '{"error":"executor OFF"}')
+                    if not _env("ORBITAL_NODE_ID") \
+                            or d.get("node_id") != _env("ORBITAL_NODE_ID"):
+                        return self.sendb(403, '{"error":"node not bound '
+                                          'to configured adapter target"}')
+                    holder = d.get("holder") or OPERATOR_ID
+                    if action == "claim":
+                        out = h.claim_steer(OPERATOR_ID, d.get("node_id"),
+                                            holder, d.get("lease_epoch"))
+                        return self.sendb(200, json.dumps(
+                            {"steer": out}))
+                    fn = h.mark_steer_delivered if action == "delivered" \
+                        else h.ack_steer
+                    return self.sendb(200, json.dumps(fn(
+                        OPERATOR_ID, parts[3], d.get("node_id"), holder,
+                        d.get("lease_epoch"))))
+                return self.sendb(404, '{"error":"not found"}')
+            except HubError as e:
+                return self.sendb(e.code, json.dumps({"error": e.msg}))
+            except Exception:
+                return self.sendb(400, '{"error":"bad steer request"}')
         if self.path.startswith("/api/hub/"):
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
