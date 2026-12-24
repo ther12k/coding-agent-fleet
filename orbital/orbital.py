@@ -564,15 +564,16 @@ def _acp_merge(incoming):
 
     Returns the snapshot to persist, or None if no incoming row is
     provably newer. A delayed batch whose rows cross a newer batch
-    (one session read earlier, another later) updates only the rows
-    it actually observed later; it can never revert a session to an
-    older observation. Equal-time rows keep the stored row, except a
-    versioned row upgrading a legacy row. A strictly newer legacy
-    envelope still replaces the whole snapshot (legacy semantics).
-    Versioned sessions absent from a batch are retained only within
-    the freshness window and the 50-row cap; legacy rows are never
-    retained under a v1 envelope. Legacy input replaces whole only
-    when newer than every stored row.
+    updates only rows it actually observed later; it can never revert
+    a session to an older observation. Equal-time rows keep the stored
+    row, except a versioned row upgrading a legacy row; a stale
+    versioned row matching a legacy row is skipped, never emitted
+    alongside it under a v1 envelope. Versioned sessions absent from
+    a batch are retained only within the freshness window and the
+    50-row cap. Rows that leave the snapshot (pruned, evicted, legacy
+    dropped) leave an observed_at tombstone (newest 1000 kept) so a
+    delayed replay cannot restore them as new. Legacy input replaces
+    whole only when newer than every stored row and tombstone.
     """
     try:
         with open(ACP) as f:
@@ -589,40 +590,52 @@ def _acp_merge(incoming):
         if isinstance(row, dict) and isinstance(row.get("id"), str):
             obs = row.get("observed_at")
             stored[row["id"]] = (row, obs if _qi(obs) else current["collected_at"])
+    raw_tomb = current.get("_observed_tombstones")
+    tomb = {k: v for k, v in raw_tomb.items()
+            if isinstance(k, str) and _qi(v)} if isinstance(raw_tomb, dict) else {}
     if "schema_version" not in incoming:
-        # Legacy replaces whole only when newer than every stored row;
-        # beating the envelope minimum would revert a session observed
-        # later than the legacy batch.
-        newest = max([obs for _, obs in stored.values()],
+        newest = max([obs for _, obs in stored.values()] + list(tomb.values()),
                      default=current["collected_at"])
         return incoming if incoming["collected_at"] > newest else None
     merged, accepted = [], False
     for row in incoming["sessions"]:
         prior = stored.pop(row["id"], None)
         if prior is None:
-            merged.append(row); accepted = True; continue
+            if row["observed_at"] > tomb.get(row["id"], -1):
+                merged.append(row); accepted = True
+            continue
         old_row, old_obs = prior
         upgrade = "vm_status" not in old_row  # legacy row -> versioned row
         if row["observed_at"] > old_obs or (row["observed_at"] == old_obs and upgrade):
             merged.append(row); accepted = True
-        else:
+        elif not upgrade:
             merged.append(old_row if _qi(old_row.get("observed_at"))
                           else dict(old_row, observed_at=old_obs))
+        # Stale versioned row matching a legacy row: skip both rather
+        # than persist a legacy row under a v1 envelope; the legacy
+        # observation survives as a tombstone below.
+        else:
+            stored[row["id"]] = prior
     if not accepted:
         return None
-    # Retain only versioned rows absent from this batch, and only while
-    # they are within the freshness window of the newest incoming
-    # observation: legacy rows would invalidate the v1 envelope, and
-    # retired IDs must neither pin collected_at nor grow past the
-    # 50-row schema cap. Newest retained rows fill remaining slots.
     horizon = max(r["observed_at"] for r in incoming["sessions"]) - FEED_MAX_AGE
     retained = [(row, obs) for row, obs in stored.values()
                 if isinstance(row.get("vm_status"), dict) and obs >= horizon]
     retained.sort(key=lambda item: item[1], reverse=True)
-    for old_row, old_obs in retained[:max(0, 50 - len(merged))]:
+    kept = retained[:max(0, 50 - len(merged))]
+    for old_row, old_obs in kept:
         merged.append(old_row if _qi(old_row.get("observed_at"))
                       else dict(old_row, observed_at=old_obs))
-    out = dict(incoming, sessions=merged)
+    merged_ids = {r["id"] for r in merged}
+    for row_id, (old_row, old_obs) in stored.items():
+        if row_id not in merged_ids:
+            tomb[row_id] = max(tomb.get(row_id, -1), old_obs)
+    for row_id in merged_ids:
+        tomb.pop(row_id, None)
+    if len(tomb) > 1000:
+        tomb = dict(sorted(tomb.items(), key=lambda item: item[1],
+                           reverse=True)[:1000])
+    out = dict(incoming, sessions=merged, _observed_tombstones=tomb)
     if merged:
         out["collected_at"] = out["as_of"] = min(r["observed_at"] for r in merged)
     return out

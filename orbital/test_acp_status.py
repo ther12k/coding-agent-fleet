@@ -320,6 +320,70 @@ class AcpStatusHttp(unittest.TestCase):
             self.assertEqual([row["id"] for row in view["sessions"]], ["sol-test"])
             self.assertEqual(view["as_of"], fresh)
 
+    def test_stale_v1_matching_legacy_row_never_emits_legacy(self):
+        base = int(time.time()) - 120
+        legacy = good_acp(collected_at=base + 20)
+        legacy["sessions"][0].update(id="sol-test", label="sol-test", adapter="pi")
+        with hook_server() as req:
+            code, receipt = req("/hook", good_feed(acp=legacy), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            # Older v1 sol row + newer v1 astra row: readable B-only v1,
+            # no legacy sol row or capabilities under the v1 envelope.
+            v1 = {"schema_version": 1, "collected_at": base + 10, "sessions": [
+                {"id": "sol-test", "label": "sol-test", "adapter": "pi",
+                 "observed_at": base + 10, "vm_status": vm_status()},
+                {"id": "astra-test", "label": "astra-test", "adapter": "pi",
+                 "observed_at": base + 30, "vm_status": vm_status(name="astra-test")}]}
+            code, receipt = req("/hook", good_feed(acp=v1), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual([row["id"] for row in view["sessions"]], ["astra-test"])
+            self.assertNotEqual(view["state"], "INVALID")
+            # The dropped legacy observation still orders sol: replaying
+            # the same stale v1 sol row alone accepts nothing.
+            replay = {"schema_version": 1, "collected_at": base + 10, "sessions": [
+                {"id": "sol-test", "label": "sol-test", "adapter": "pi",
+                 "observed_at": base + 10, "vm_status": vm_status()}]}
+            code, receipt = req("/hook", good_feed(acp=replay), **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+
+    def test_cap_evicted_session_replay_rejected_by_tombstone(self):
+        base = int(time.time()) - 600
+        def batch(rows):
+            return {"schema_version": 1,
+                    "collected_at": min(obs for _, obs, _ in rows),
+                    "sessions": [
+                        {"id": name, "label": name, "adapter": "pi",
+                         "observed_at": obs,
+                         "vm_status": vm_status(name=name, **extra)}
+                        for name, obs, extra in rows]}
+        idle = {"lifecycle": "idle", "turn_started_at": None,
+                "turn_elapsed_seconds": None, "silence_seconds": 0,
+                "silence_state": "ok"}
+        with hook_server() as req:
+            code, receipt = req("/hook", good_feed(
+                acp=batch([("astra-test", base + 30, {})])), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            for start in range(0, 50, 10):  # evict astra at the 50 cap
+                rows = [(f"s{start + i}", base + 40 + start, {})
+                        for i in range(10)]
+                code, receipt = req("/hook", good_feed(acp=batch(rows)),
+                                    **self.hook)
+                self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertNotIn("astra-test", [r["id"] for r in view["sessions"]])
+            # Delayed astra idle from before its evicted busy observation,
+            # carried by a fresh sol row: sol lands, astra stays absent.
+            code, receipt = req("/hook", good_feed(acp=batch([
+                ("astra-test", base + 20, idle),
+                ("sol-test", base + 90, {})])), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            ids = [row["id"] for row in view["sessions"]]
+            self.assertIn("sol-test", ids)
+            self.assertNotIn("astra-test", ids)
+            self.assertNotEqual(view["state"], "INVALID")
+
     def test_direct_hook_rejects_mismatched_session_identity(self):
         with hook_server() as req:
             for overrides, adapter in (({"name": "someone-else"}, "pi"),
