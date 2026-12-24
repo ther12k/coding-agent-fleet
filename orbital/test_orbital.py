@@ -454,6 +454,12 @@ class QueueExternalStatus(unittest.TestCase):
         self.assertIsNotNone(v)  # hook must not ignore whole snapshot
         self.assertEqual(v["jobs"][0]["status"], "external")
         self.assertEqual(v["counts"]["external"], 1)
+        # Renderer: external is active -- same sort rank + STALE
+        # warning as running, never buried below done jobs.
+        html = orbital.HTML
+        self.assertIn("external:'● External'", html)
+        self.assertIn("order={running:0,external:0,", html)
+        self.assertIn("(j.status==='running'||j.status==='external')", html)
 
 class QueueHttp(HttpAuthDecision):
     def test_queue_auth_and_hook_roundtrip(self):

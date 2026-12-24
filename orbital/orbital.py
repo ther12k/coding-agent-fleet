@@ -995,17 +995,17 @@ $('approvalBody').innerHTML=ap?[['Repo',ap.repo],['PR',ap.pr?'#'+ap.pr:'-'],['Br
 +(jump>=0?`<div class="actions"><button id="jumpApproval">Buka thread approval ini</button></div>`:'')
 :'<div class="empty"><b>Tidak ada approval menunggu</b>Approval nyata tampil terikat repo, branch, full SHA, dan diff.</div>';
 const jb=$('jumpApproval');if(jb)jb.onclick=()=>{selected=jump;renderProjects();renderThread();renderGates();renderApproval()}}
-const qIcon={running:'● Running',queued:'◷ Queued',suspect:'◴ Suspect',done:'✓ Done',failed:'× Failed',cancelled:'○ Cancelled'};
-function jobStale(j){const hb=j.heartbeat_age_s??j.heartbeatAgeS;return j.status==='running'&&typeof hb==='number'&&hb>600}
+const qIcon={running:'● Running',external:'● External',queued:'◷ Queued',suspect:'◴ Suspect',done:'✓ Done',failed:'× Failed',cancelled:'○ Cancelled'};
+function jobStale(j){const hb=j.heartbeat_age_s??j.heartbeatAgeS;return (j.status==='running'||j.status==='external')&&typeof hb==='number'&&hb>600}
 function renderQueue(q){const jobs=Array.isArray(q.jobs)?q.jobs:[],c=q.counts||{};
 $('queueState').textContent=(q.state||'FRESH')+(q.as_of?' · '+new Date(q.as_of*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
 const cap=q.capacity||{},pr=q.pressure||{};
-$('queueCounts').innerHTML=[['Running',c.running],['Queued',c.queued],['Suspect',c.suspect],['Done',c.done],
+$('queueCounts').innerHTML=[['Running',c.running],['External jobs',c.external],['Queued',c.queued],['Suspect',c.suspect],['Done',c.done],
 ['Native',(cap.native_used??q.native_used??'-')+'/'+(cap.max_running??q.max_running??6)],
 ['External',(cap.external_used??q.external_used??'-')+'/'+(cap.external_cap??q.external_cap??4)],
 ['Pressure','L'+(pr.level??q.pressure_level??'-')]]
 .map(([k,v])=>`<span class="badge">${esc(k)} <b>${esc(v??'-')}</b></span>`).join('');
-const order={running:0,suspect:1,queued:2,done:3,failed:4,cancelled:5};
+const order={running:0,external:0,suspect:1,queued:2,done:3,failed:4,cancelled:5};
 const sorted=[...jobs].sort((a,b)=>(order[a.status]??9)-(order[b.status]??9)||(a.priority??9)-(b.priority??9));
 $('queueJobs').innerHTML=sorted.length?sorted.map(j=>{const stale=jobStale(j),hb=j.heartbeat_age_s;
 return `<div class="job ${stale?'stalejob':''}"><div class="row"><span class="prio p${esc(j.priority??'')}">P${esc(j.priority??'-')}</span><b title="${esc(j.title||'')}">${esc(j.title||j.id||'job')}</b><span class="st ${stale?'stale':esc(j.status)}">${stale?'◴ STALE':esc(qIcon[j.status]||j.status||'')}</span></div>
