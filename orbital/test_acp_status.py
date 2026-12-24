@@ -465,6 +465,29 @@ class AcpStatusHttp(unittest.TestCase):
             view = req("/api/acp", **self.op)[1]
             self.assertEqual([row["id"] for row in view["sessions"]], ["sol-test"])
 
+    def test_new_session_below_unrelated_watermark_still_lands(self):
+        base = int(time.time()) - 120
+        def row(name, obs):
+            return {"id": name, "label": name, "adapter": "pi",
+                    "observed_at": obs, "vm_status": vm_status(name=name)}
+        with hook_server() as req:
+            for cycle in range(2):
+                t = base + cycle * 10
+                code, receipt = req("/hook", good_feed(acp={
+                    "schema_version": 1, "collected_at": t + 1,
+                    "sessions": [row("astra-test", t + 1)]}), **self.hook)
+                self.assertEqual((code, receipt["acp"]), (200, True))
+                # Sol was never stored/tombstoned; its older row must
+                # not be suppressed by Astra's newer timestamp.
+                code, receipt = req("/hook", good_feed(acp={
+                    "schema_version": 1, "collected_at": t,
+                    "sessions": [row("sol-test", t), row("astra-test", t + 2)]}),
+                    **self.hook)
+                self.assertEqual((code, receipt["acp"]), (200, True))
+                view = req("/api/acp", **self.op)[1]
+                self.assertEqual({r["id"] for r in view["sessions"]},
+                                 {"sol-test", "astra-test"})
+
     def test_direct_hook_rejects_mismatched_session_identity(self):
         with hook_server() as req:
             for overrides, adapter in (({"name": "someone-else"}, "pi"),
