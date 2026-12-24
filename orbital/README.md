@@ -55,7 +55,8 @@ of one session are serialized across collector processes with an flock
 held for the whole call and stamped at completion under the lock, so
 stamp order matches sample order and a delayed collector cannot
 overwrite a newer observation; lock contention past the wait budget
-omits ACP rather than guessing an order. Each `vm_status` carries:
+omits ACP rather than guessing an order. Collectors must share the
+same writable collector directory for the lock to coordinate them. Each `vm_status` carries:
 
 - `lifecycle` and `error_class`, using the VM status vocabulary; no raw errors.
 - The upstream `last_activity_at`, `turn_started_at`, `turn_elapsed_seconds`,
@@ -83,7 +84,8 @@ over legacy data. Sessions absent from a v1 batch are retained only within
 the 30-minute freshness window and the 50-row cap; legacy rows are never
 retained under a v1 envelope. Rows that leave the snapshot leave an
 `observed_at` tombstone (newest 1,000) so delayed replays cannot restore
-them as new. An unversioned snapshot replaces the whole
+them as new, and an ordering watermark persists across schema
+flips including empty snapshots. An unversioned snapshot replaces the whole
 snapshot only when newer than every stored row. All v1 rows have disabled action capabilities and no transcript
 or pending permissions; no daemon IDs or decision tokens are forwarded.
 A future control slice must negotiate adapter capabilities, keep queued send

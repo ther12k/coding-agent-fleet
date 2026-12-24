@@ -573,7 +573,9 @@ def _acp_merge(incoming):
     50-row cap. Rows that leave the snapshot (pruned, evicted, legacy
     dropped) leave an observed_at tombstone (newest 1000 kept) so a
     delayed replay cannot restore them as new. Legacy input replaces
-    whole only when newer than every stored row and tombstone.
+    whole only when newer than every stored row and tombstone. An
+    _observed_watermark persists the ordering boundary across schema
+    flips, including empty snapshots.
     """
     try:
         with open(ACP) as f:
@@ -593,10 +595,15 @@ def _acp_merge(incoming):
     raw_tomb = current.get("_observed_tombstones")
     tomb = {k: v for k, v in raw_tomb.items()
             if isinstance(k, str) and _qi(v)} if isinstance(raw_tomb, dict) else {}
+    # Ordering boundary across schema flips: an empty snapshot still
+    # advances it, so a delayed row from before that boundary cannot
+    # reappear and move as_of backward.
+    watermark = max([current["collected_at"]]
+                    + [obs for _, obs in stored.values()] + list(tomb.values())
+                    + ([current["_observed_watermark"]]
+                       if _qi(current.get("_observed_watermark")) else []))
     if "schema_version" not in incoming:
-        newest = max([current["collected_at"]]
-                     + [obs for _, obs in stored.values()] + list(tomb.values()))
-        if incoming["collected_at"] <= newest:
+        if incoming["collected_at"] <= watermark:
             return None
         # Preserve ordering high-water marks across the replacement:
         # omitted stored rows tombstone at their observation, existing
@@ -611,12 +618,14 @@ def _acp_merge(incoming):
         if len(tomb) > 1000:
             tomb = dict(sorted(tomb.items(), key=lambda item: item[1],
                                reverse=True)[:1000])
-        return dict(incoming, _observed_tombstones=tomb)
+        return dict(incoming, _observed_tombstones=tomb,
+                    _observed_watermark=max(watermark,
+                                            incoming["collected_at"]))
     merged, accepted = [], False
     for row in incoming["sessions"]:
         prior = stored.pop(row["id"], None)
         if prior is None:
-            if row["observed_at"] > tomb.get(row["id"], -1):
+            if row["observed_at"] > max(tomb.get(row["id"], -1), watermark):
                 merged.append(row); accepted = True
             continue
         old_row, old_obs = prior
@@ -650,7 +659,10 @@ def _acp_merge(incoming):
     if len(tomb) > 1000:
         tomb = dict(sorted(tomb.items(), key=lambda item: item[1],
                            reverse=True)[:1000])
-    out = dict(incoming, sessions=merged, _observed_tombstones=tomb)
+    out = dict(incoming, sessions=merged, _observed_tombstones=tomb,
+               _observed_watermark=max(
+                   [watermark] + [r["observed_at"] for r in merged]
+                   + list(tomb.values())))
     if merged:
         out["collected_at"] = out["as_of"] = min(r["observed_at"] for r in merged)
     return out

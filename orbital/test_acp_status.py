@@ -440,6 +440,30 @@ class AcpStatusHttp(unittest.TestCase):
             view = req("/api/acp", **self.op)[1]
             self.assertEqual(view["as_of"], base + 30)
             self.assertEqual(view["sessions"], [])
+            # Delayed v1 sol from before the empty-snapshot boundary
+            # cannot restore the session or move as_of backward, and
+            # the legacy payload stays rejected afterwards.
+            delayed = {"schema_version": 1, "collected_at": base + 25,
+                       "sessions": [
+                           {"id": "sol-test", "label": "sol-test",
+                            "adapter": "pi", "observed_at": base + 25,
+                            "vm_status": vm_status()}]}
+            code, receipt = req("/hook", good_feed(acp=delayed), **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+            code, receipt = req("/hook", good_feed(acp=older), **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual((view["as_of"], view["sessions"]), (base + 30, []))
+            # A v1 row newer than the boundary still lands.
+            fresh = {"schema_version": 1, "collected_at": base + 40,
+                     "sessions": [
+                         {"id": "sol-test", "label": "sol-test",
+                          "adapter": "pi", "observed_at": base + 40,
+                          "vm_status": vm_status()}]}
+            code, receipt = req("/hook", good_feed(acp=fresh), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual([row["id"] for row in view["sessions"]], ["sol-test"])
 
     def test_direct_hook_rejects_mismatched_session_identity(self):
         with hook_server() as req:
