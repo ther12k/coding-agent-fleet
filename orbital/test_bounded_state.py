@@ -2,10 +2,11 @@
 
 HTTP OFF: all 1,463 nonempty sequences of length <= 3 over 11 requests
 (8 route actions, with takeover and stale heartbeat/send variants), 4,246 requests.
-Hub: all 306 nonempty sequences of length <= 2 over 17 events, plus 646
-length-3 sequences with lease-bearing prefixes (see hub_sequences), and 95
-selected length-4/5 traces (52 + 43) for drain/retry, reconciliation, and fencing.
-That is 1,047 Hub traces (2,956 steps), excluding the mutation replay.
+Hub: all 462 nonempty sequences of length <= 2 over 21 events, plus 966
+length-3 sequences with lease-bearing prefixes (see hub_sequences), and 121
+selected length-4/5 traces (65 + 56) for drain/retry, reconciliation, fencing,
+and heartbeat renewal. That is 1,549 Hub traces (4,341 steps), excluding the
+mutation replay.
 Both searches run shortest first and stop at the first failed assertion;
 minimality is within the enumerated space. The Hub model covers one node,
 one session, and synchronous adapter outcomes, not concurrent/crash recovery.
@@ -21,9 +22,6 @@ from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from http.server import ThreadingHTTPServer
 
-os.environ.setdefault("ORBITAL_HOOK_TOKEN", "hook-test")
-os.environ.setdefault("ORBITAL_OPERATOR_TOKEN", "op-test")
-import orbital
 from hub import AdapterRejected, AdapterUnknown, Hub, HubError
 
 
@@ -97,21 +95,26 @@ HTTP_EVENTS = {
 }
 
 
-class KeepAliveHandler(orbital.H):
-    # Transport only: replay each sequence on one loopback connection
-    # without changing the production handler's routing or policy.
-    protocol_version = "HTTP/1.1"
-    wbufsize = -1  # flush headers and body together
-
-
 class ExecutorOffTest(unittest.TestCase):
     def test_off_routes_have_no_execution_side_effects(self):
+        # During discovery, let test_orbital import the service with its
+        # own test tokens. For standalone runs, override the imported
+        # tokens below instead of relying on the inherited environment.
+        import orbital
+
+        class KeepAliveHandler(orbital.H):
+            # Transport only: one connection per sequence, unchanged routing.
+            protocol_version = "HTTP/1.1"
+            wbufsize = -1  # flush headers and body together
+
         adapter = RecordingAdapter()
         with tempfile.TemporaryDirectory() as base:
-            saved = orbital.BASE, orbital._hub, orbital.EXECUTOR_ON, orbital.pi_adapter
+            saved = (orbital.BASE, orbital._hub, orbital.EXECUTOR_ON, orbital.pi_adapter,
+                     orbital.OPERATOR_TOKEN, orbital.HOOK_TOKEN)
             try:
                 orbital.BASE, orbital._hub = base, None
                 orbital.pi_adapter, orbital.EXECUTOR_ON = adapter, False
+                orbital.OPERATOR_TOKEN, orbital.HOOK_TOKEN = "op-test", "hook-test"
                 with ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler) as server:
                     server.daemon_threads = False  # join workers before restoring globals
                     runner = threading.Thread(target=server.serve_forever,
@@ -126,7 +129,8 @@ class ExecutorOffTest(unittest.TestCase):
                                                         timeout=5)) as conn:
                                 for end, event in enumerate(events, 1):
                                     prefix = trace(events[:end])
-                                    response = self.request(conn, event, prefix)
+                                    response = self.request(conn, event, prefix,
+                                                            orbital.OPERATOR_TOKEN)
                                     self.assertEqual(response, (503, {"error": "executor OFF"}),
                                                      prefix)
                                     self.assertIsNone(orbital._hub, prefix)
@@ -137,16 +141,17 @@ class ExecutorOffTest(unittest.TestCase):
                         runner.join()
             finally:
                 test_hub = orbital._hub
-                orbital.BASE, orbital._hub, orbital.EXECUTOR_ON, orbital.pi_adapter = saved
+                (orbital.BASE, orbital._hub, orbital.EXECUTOR_ON, orbital.pi_adapter,
+                 orbital.OPERATOR_TOKEN, orbital.HOOK_TOKEN) = saved
                 if test_hub is not None and test_hub is not saved[1]:
                     test_hub.db.close()
 
-    def request(self, conn, event, prefix):
+    def request(self, conn, event, prefix, operator_token):
         method, path, body = HTTP_EVENTS[event]
         try:
             conn.request(method, path, json.dumps(body) if body is not None else None,
                          headers={"Content-Type": "application/json",
-                                  "X-Orbital-Operator": orbital.OPERATOR_TOKEN})
+                                  "X-Orbital-Operator": operator_token})
             response = conn.getresponse()
             return response.status, json.loads(response.read())
         except (HTTPException, OSError, ValueError) as exc:
@@ -232,9 +237,11 @@ class Model:
             self.pending = cmd
         return 502, True
 
-    def reconcile(self, resolution):
+    def reconcile(self, resolution, confirmed):
         if self.pending is None:
             return 404
+        if not confirmed:
+            return 409
         if resolution == "applied":
             self.apply(self.pending)
         self.pending = None
@@ -251,12 +258,22 @@ COMMAND_EVENTS = {
     "cmd-stop-current": "stop",
     "cmd-bad-action": "bad",
 }
+CLOCK_EVENTS = {
+    "advance-clock-15s": 15,
+    "advance-clock-16s": 16,
+    "advance-clock-past-stall": 31,
+}
+RECONCILE_EVENTS = {
+    "reconcile-applied": ("applied", True),
+    "reconcile-discarded": ("discarded", True),
+    "reconcile-applied-unconfirmed": ("applied", False),
+    "reconcile-discarded-unconfirmed": ("discarded", False),
+}
 HUB_EVENTS = (
     "lease-a", "lease-b", "heartbeat-current", "heartbeat-stale",
-    *COMMAND_EVENTS, "advance-clock-past-stall",
+    *COMMAND_EVENTS, *CLOCK_EVENTS,
     "adapter-mode-ok", "adapter-mode-rejected", "adapter-mode-unknown",
-    "adapter-mode-generic", "reconcile-applied", "reconcile-discarded",
-    "retry-last-command",
+    "adapter-mode-generic", *RECONCILE_EVENTS, "retry-last-command",
 )
 
 
@@ -269,7 +286,7 @@ def hub_sequences():
     # and no-op prefixes are covered by the exhaustive depth-2 search.
     leases = {"lease-a", "lease-b"}
     other_setup = {e for e in HUB_EVENTS if e.startswith("adapter-mode-")}
-    other_setup.add("advance-clock-past-stall")
+    other_setup.update(CLOCK_EVENTS)
     live_setup = leases | other_setup | COMMAND_EVENTS.keys() | {
         "heartbeat-current", "heartbeat-stale",
     }
@@ -299,6 +316,11 @@ def targeted_traces():
                 for resolution in ("applied", "discarded"):
                     yield setup + (f"reconcile-{resolution}", "retry-last-command")
                     yield setup + (f"reconcile-{resolution}", "lease-b")
+                    yield setup + (f"reconcile-{resolution}-unconfirmed", "retry-last-command")
+    # At t+31 the original lease would be stalled, but the successful
+    # heartbeat at t+15 extends it under the same epoch.
+    yield ("lease-a", "advance-clock-15s", "heartbeat-current",
+           "advance-clock-16s", "cmd-send-current")
     yield ("lease-a", "cmd-send-current", "lease-b", "retry-last-command")
     yield ("lease-a", "cmd-send-current", "advance-clock-past-stall", "retry-last-command")
     yield ("lease-a", "cmd-send-current", "lease-b", "lease-a", "retry-last-command")
@@ -361,18 +383,18 @@ class BoundedHubTest(unittest.TestCase):
                 expected = model.heartbeat(holder, epoch)
                 hub.heartbeat(NODE, holder, epoch)
                 actual = 200
-            elif event == "advance-clock-past-stall":
-                model.clock.t += 31
+            elif event in CLOCK_EVENTS:
+                model.clock.t += CLOCK_EVENTS[event]
             elif event.startswith("adapter-mode-"):
                 model.mode = adapter.mode = event.removeprefix("adapter-mode-")
-            elif event.startswith("reconcile-"):
-                resolution = event.removeprefix("reconcile-")
+            elif event in RECONCILE_EVENTS:
+                resolution, confirmed = RECONCILE_EVENTS[event]
                 # Look up the exact ID handed to the fake, not an ID read
                 # from the DB under test. With one SID, a pending op must
                 # be the most recent admission until it is reconciled.
                 op_id = adapter.calls[-1].op_id if model.pending is not None else "missing"
-                expected = model.reconcile(resolution)
-                hub.reconcile(ACTOR, op_id, resolution, confirm_terminated=True)
+                expected = model.reconcile(resolution, confirmed)
+                hub.reconcile(ACTOR, op_id, resolution, confirm_terminated=confirmed)
                 actual = 200
             else:
                 if event == "retry-last-command":
@@ -403,11 +425,13 @@ class BoundedHubTest(unittest.TestCase):
         self.assertEqual(actual, expected, f"{prefix}: event status")
         self.check_state(hub, model, adapter, prefix)
 
-        audit = list(hub.db.execute("SELECT id, detail FROM audit ORDER BY id"))
+        audit = list(hub.db.execute("SELECT id, ok, detail FROM audit ORDER BY id"))
         latest_id = audit[-1][0] if audit else 0
         if cmd is not None:
             self.assertGreater(latest_id, audit_id, f"{prefix}: command missing audit row")
-        for _, detail in audit:
+            self.assertEqual(audit[-1][1], int(expected == 200),
+                             f"{prefix}: command audit outcome")
+        for _, _, detail in audit:
             self.assertNotIn(CANARY, detail, f"{prefix}: command text leaked into audit")
         return latest_id
 
