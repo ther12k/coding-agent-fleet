@@ -178,6 +178,36 @@ class SteerHubTest(unittest.TestCase):
         self.assertTrue(self.h.revoke_operator_session(sess2["token"]))
         self.assertIsNone(self.h.validate_operator_session(sess2["token"]))
 
+    def bind_session(self, session, node):
+        with self.h.lock, self.h.db:
+            self.h.db.execute(
+                "INSERT INTO sessions VALUES(?,?,?,?,?)"
+                " ON CONFLICT(session_id) DO UPDATE SET"
+                " node_id=excluded.node_id",
+                (session, node, 1, "idle", self.clock.t))
+
+    def test_session_ownership_enforced(self):
+        # Known session bound to nodeA: enqueue for node1 rejected.
+        self.bind_session("sessA", "nodeA")
+        with self.assertRaises(hubmod.HubError) as cm:
+            self.enqueue(session="sessA")
+        self.assertEqual(cm.exception.code, 409)
+        # Parked unknown session, later bound elsewhere: claim fences
+        # it CANCELLED and moves to the next steer, never delivers.
+        a = self.enqueue(key="key-own1", session="sessP", text="parked")
+        b = self.enqueue(key="key-own2", session="sess1", text="next")
+        self.bind_session("sessP", "nodeA")
+        got = self.h.claim_steer("operator", "node1", "holder1", 1)
+        self.assertEqual(got["id"], b["id"])
+        self.assertEqual(self.h.get_steer(a["id"])["status"], "CANCELLED")
+        # Ownership changes after claim: deliver/ack fenced.
+        self.bind_session("sess1", "nodeA")
+        with self.assertRaises(hubmod.HubError) as cm:
+            self.h.mark_steer_delivered("operator", b["id"], "node1",
+                                        "holder1", 1)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertEqual(self.h.get_steer(b["id"])["status"], "CANCELLED")
+
     def test_audit_never_contains_text(self):
         self.enqueue(text="SECRET-STEER-TEXT")
         self.h.claim_steer("operator", "node1", "holder1", 1)
@@ -314,6 +344,33 @@ class SteerHttpTest(unittest.TestCase):
         code, _, raw = self.req("GET", f"/api/steer/{sid}",
                                 headers=self.OP)
         self.assertEqual(json.loads(raw)["status"], "CANCELLED")
+
+    def test_cookie_read_projections_but_not_writes(self):
+        code, headers, raw = self.req("POST", "/api/operator/session",
+                                      {}, self.OP)
+        token = headers["Set-Cookie"].split(";")[0].split("=", 1)[1]
+        csrf = json.loads(raw)["csrf"]
+        ck = {"Cookie": f"orbital_operator={token}"}
+        for path in ("/api/acp", "/api/status", "/api/feed"):
+            code, _, _ = self.req("GET", path, headers=ck)
+            self.assertEqual(code, 200, path)
+        # Cookie alone (even + CSRF) does not authorize decision write:
+        # that route stays header-token only.
+        code, _, _ = self.req("POST", "/api/decision", {},
+                              dict(ck, **{"X-Orbital-CSRF": csrf,
+                                          "Content-Type":
+                                          "application/json"}))
+        self.assertEqual(code, 401)
+
+    def test_deep_link_hash_selection_js(self):
+        self.assertIn("hashSession", orbital.HTML)
+        self.assertIn("acpHashWanted", orbital.HTML)
+        self.assertIn("tidak dialihkan ke session lain", orbital.HTML)
+        # hash target present -> selected; absent -> acpSel=null, the
+        # first-session default only runs without a hash target
+        self.assertIn("else acpSel=null", orbital.HTML)
+        self.assertIn("else if(ss.length&&!ss.some(s=>s.id===acpSel))"
+                      "acpSel=ss[0].id", orbital.HTML)
 
     def test_mobile_approval_band_css(self):
         self.assertIn("@media(max-width:430px)", orbital.HTML)

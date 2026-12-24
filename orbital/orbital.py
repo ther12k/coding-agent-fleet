@@ -1304,18 +1304,23 @@ try{const r=await authFetch('/api/mailbox/compose',{method:'POST',headers:{'Cont
 const d=await r.json();if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
 $('mbNote').textContent='Terkirim via backend mailbox: '+(d.id||'ok');$('mbBody').value='';loadMailbox()}
 catch(e){$('mbNote').textContent='× Gagal kirim: '+e.message}};
-let acpCache=null,acpSel=null;
+let acpCache=null;
+const hashSession=()=>{if(typeof location==='undefined')return null;const m=location.hash.match(/^#session=([A-Za-z0-9_.%-]{1,128})$/);try{return m?decodeURIComponent(m[1]):null}catch(e){return null}};
+let acpHashWanted=hashSession(),acpSel=acpHashWanted;
+if(typeof addEventListener!=='undefined')addEventListener('hashchange',()=>{acpHashWanted=hashSession();if(acpHashWanted)acpSel=acpHashWanted;renderAcp()});
 const acpSess=()=>((acpCache&&acpCache.sessions)||[]).find(s=>s.id===acpSel)||null;
 function renderAcp(){const a=acpCache;if(!a)return;
 $('acpState').textContent=(a.state||'OFFLINE')+(a.as_of?' · '+new Date(a.as_of*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
-const ss=a.sessions||[];if(ss.length&&!ss.some(s=>s.id===acpSel))acpSel=ss[0].id;
-$('acpRail').innerHTML=ss.length?ss.map(s=>`<button class="acpsess ${s.id===acpSel?'sel':''}" role="option" aria-selected="${s.id===acpSel}" data-acp="${esc(s.id)}"><b>${esc(s.label)}</b><small>${esc(s.adapter||'acp')} · ${esc(s.state)}${s.pending_permissions.length?' · ⚠ '+s.pending_permissions.length+' permission':''}</small></button>`).join('')
-:'<div class="empty"><b>Tidak ada session ACP</b>Session daemon tampil saat collector mengirim snapshot.</div>';
-document.querySelectorAll('[data-acp]').forEach(b=>b.onclick=()=>{acpSel=b.dataset.acp;renderAcp()});
+const ss=a.sessions||[];
+if(acpHashWanted){if(ss.some(s=>s.id===acpHashWanted)){acpSel=acpHashWanted;acpHashWanted=null}else acpSel=null}
+else if(ss.length&&!ss.some(s=>s.id===acpSel))acpSel=ss[0].id;
+$('acpRail').innerHTML=(acpHashWanted?'<div class="empty"><b>Session deep-link tidak ditemukan</b>Target link tidak ada di projection saat ini — tidak dialihkan ke session lain.</div>':'')+(ss.length?ss.map(s=>`<button class="acpsess ${s.id===acpSel?'sel':''}" role="option" aria-selected="${s.id===acpSel}" data-acp="${esc(s.id)}"><b>${esc(s.label)}</b><small>${esc(s.adapter||'acp')} · ${esc(s.state)}${s.pending_permissions.length?' · ⚠ '+s.pending_permissions.length+' permission':''}</small></button>`).join('')
+:(acpHashWanted?'':'<div class="empty"><b>Tidak ada session ACP</b>Session daemon tampil saat collector mengirim snapshot.</div>'));
+document.querySelectorAll('[data-acp]').forEach(b=>b.onclick=()=>{acpHashWanted=null;acpSel=b.dataset.acp;renderAcp()});
 const s=acpSess(),live=!!a.backend_configured&&a.state==='FRESH',caps=s?s.capabilities:{};
 acpRenderDraft(s?s.id:null);
 $('acpTitle').textContent=s?s.label:'Session';
-$('acpSub').textContent=s?`${s.id} · ${s.adapter||'acp'} · ${s.state}`:'Pilih session di rail.';
+$('acpSub').textContent=s?`${s.id} · ${s.adapter||'acp'} · ${s.state}`:(acpHashWanted?'Deep-link target tidak ditemukan — pilih session manual di rail.':'Pilih session di rail.');
 $('acpCaps').innerHTML=s?['steer','interrupt','cancel','permission'].map(k=>`<span class="chip">${k}: ${caps[k]?'ya':'tidak'}</span>`).join(''):'';
 const tr=s?s.transcript||[]:[];
 $('acpTranscript').innerHTML=tr.length?tr.map(t=>`<div class="msg"><div class="avatar">◉</div><div class="bubble">${esc(t)}</div></div>`).join('')
@@ -1503,6 +1508,10 @@ class H(BaseHTTPRequestHandler):
             if k == "orbital_operator":
                 return v
         return ""
+    def _operator_read(self):
+        # GET projections: header token or cookie session (SameSite=
+        # Strict, read-only). Writes keep header token / CSRF rules.
+        return self._operator() or self._steer_auth()
     def _steer_auth(self, write=False):
         """Operator auth for steer/deep-link routes: header token, or
         cookie session (ambient, so writes also need X-Orbital-CSRF).
@@ -1526,7 +1535,7 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/":
             self.sendb(200, HTML, "text/html; charset=utf-8")
         elif self.path == "/api/hub/reconciliations":
-            if not self._operator():
+            if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
@@ -1537,7 +1546,7 @@ class H(BaseHTTPRequestHandler):
             except HubError as e:
                 self.sendb(e.code, json.dumps({"error": e.msg}))
         elif self.path.startswith("/api/hub/node/"):
-            if not self._operator():
+            if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
@@ -1547,7 +1556,7 @@ class H(BaseHTTPRequestHandler):
             except HubError as e:
                 self.sendb(e.code, json.dumps({"error": e.msg}))
         elif self.path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
-            if not self._operator():
+            if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             self.sendb(200, json.dumps(status() if self.path.endswith("status") else feed() if self.path.endswith("feed") else queue_projection() if self.path.endswith("queue") else acp_projection() if self.path.endswith("acp") else mailbox_projection()))
         elif urlparse(self.path).path == "/api/steer" or \

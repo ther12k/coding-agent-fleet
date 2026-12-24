@@ -816,16 +816,30 @@ class Hub:
             out["text"] = row["text"]
         return out
 
+    def _session_owner(self, session_id):
+        row = self.db.execute(
+            "SELECT node_id FROM sessions WHERE session_id=?",
+            (session_id,)).fetchone()
+        return row[0] if row else None
+
     def _steer_sweep(self, row, t):
         """Caller holds BEGIN IMMEDIATE. Lazily fence a live row whose
-        TTL passed or whose kill-switch generation is stale; returns
-        the (possibly updated) row. Terminal rows never move."""
+        TTL passed, whose kill-switch generation is stale, or whose
+        session is now bound to another node; returns the (possibly
+        updated) row. Terminal rows never move. Unknown session =
+        parked intent (allowed at enqueue), ownership rechecked at
+        every step so a later binding to another node fences it
+        before any DELIVERED/ACKED receipt can be minted."""
         if row["status"] in STEER_TERMINAL or row["status"] == "DELIVERED":
             return row
+        owner = self._session_owner(row["session_id"])
         if t >= row["expires_at"]:
             status, detail = "EXPIRED", "steer expired (TTL)"
         elif row["kill_switch_gen"] != self._kill_gen():
             status, detail = "CANCELLED", "steer fenced by kill-switch gen"
+        elif owner is not None and owner != row["node_id"]:
+            status, detail = "CANCELLED", \
+                "steer fenced: session bound to another node"
         else:
             return row
         self.db.execute(
@@ -880,6 +894,13 @@ class Hub:
                     row = self._steer_sweep(row, t)
                     self.db.commit()
                     return self._steer_receipt(row, deduped=True)
+                owner = self._session_owner(session_id)
+                if owner is not None and owner != node_id:
+                    self._audit(actor, "steer_enqueue", node_id,
+                                session_id, None, False,
+                                "session bound to another node")
+                    self.db.commit()
+                    raise HubError(409, "session belongs to another node")
                 sid = _ulid(t)
                 self.db.execute(
                     "INSERT INTO steer_inbox VALUES"
@@ -982,6 +1003,9 @@ class Hub:
                     raise HubError(code, msg)
                 if row["node_id"] != node_id:
                     fail(409, "steer belongs to another node")
+                owner = self._session_owner(row["session_id"])
+                if owner is not None and owner != node_id:
+                    fail(409, "session bound to another node")
                 if row["status"] != from_status:
                     fail(409, f"steer is {row['status']}, "
                               f"expected {from_status}")
