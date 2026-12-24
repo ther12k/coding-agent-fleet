@@ -526,6 +526,66 @@ class AcpStatusHttp(unittest.TestCase):
             self.assertEqual({r["id"] for r in view["sessions"]},
                              {"sol-test", "astra-test"})
 
+    def test_never_seen_v1_below_legacy_boundary_keeps_legacy_guard(self):
+        base = int(time.time()) - 120
+        with hook_server() as req:
+            code, receipt = req("/hook", good_feed(
+                acp={"collected_at": base + 30, "sessions": []}), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            legacy = good_acp(collected_at=base + 26)
+            legacy["sessions"][0].update(id="sol-test", label="sol-test",
+                                          adapter="pi")
+            code, receipt = req("/hook", good_feed(acp=legacy), **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+            # Never-seen v1 sol below the boundary lands per-session...
+            v1 = {"schema_version": 1, "collected_at": base + 25, "sessions": [
+                {"id": "sol-test", "label": "sol-test", "adapter": "pi",
+                 "observed_at": base + 25, "vm_status": vm_status()}]}
+            code, receipt = req("/hook", good_feed(acp=v1), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            # ...but does not reopen the legacy door from before it.
+            code, receipt = req("/hook", good_feed(acp=legacy), **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual([row["id"] for row in view["sessions"]], ["sol-test"])
+            self.assertFalse(view["sessions"][0]["capabilities"]["cancel"])
+
+    def test_tombstone_cap_keeps_just_departed_ids(self):
+        base = int(time.time()) - 120
+        stored = {"source": "REAL-ACP", "schema_version": 1,
+                  "collected_at": base + 21, "as_of": base + 21,
+                  "sessions": [
+                      {"id": f"live{i}", "label": f"live{i}", "adapter": "pi",
+                       "observed_at": base + 21,
+                       "vm_status": vm_status(name=f"live{i}"),
+                       "state": "running",
+                       "capabilities": dict.fromkeys(orbital.ACP_CAPS, False),
+                       "transcript": [], "pending_permissions": []}
+                      for i in range(50)],
+                  "_observed_tombstones": {f"old{i}": base + 29
+                                           for i in range(1000)}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "acp.json")
+            path.write_text(json.dumps(stored))
+            with patch.object(orbital, "ACP", str(path)):
+                out = orbital._acp_merge(
+                    {"collected_at": base + 30, "sessions": []})
+            self.assertIsNotNone(out)
+            tomb = out["_observed_tombstones"]
+            self.assertEqual(len(tomb), 1000)
+            for i in range(50):
+                self.assertEqual(tomb[f"live{i}"], base + 30)
+            # Delayed replay of a just-removed ID stays rejected.
+            path.write_text(json.dumps(out))
+            with patch.object(orbital, "ACP", str(path)):
+                replay = orbital.validate_acp(
+                    {"schema_version": 1, "collected_at": base + 20,
+                     "sessions": [{"id": "live0", "label": "live0",
+                                   "adapter": "pi",
+                                   "observed_at": base + 20,
+                                   "vm_status": vm_status(name="live0")}]})
+                self.assertIsNone(orbital._acp_merge(replay))
+
     def test_direct_hook_rejects_mismatched_session_identity(self):
         with hook_server() as req:
             for overrides, adapter in (({"name": "someone-else"}, "pi"),

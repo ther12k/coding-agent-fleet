@@ -559,6 +559,16 @@ def validate_acp(d, now=None):
             "steer_semantics": "queued-next-turn"}
 
 
+def _acp_trim_tombstones(tomb, priority=()):
+    """Cap tombstones at newest 1000; priority IDs win timestamp ties
+    so a replacement never evicts the IDs it just removed."""
+    if len(tomb) <= 1000:
+        return tomb
+    prio = set(priority)
+    ranked = sorted(tomb.items(),
+                    key=lambda item: (item[1], item[0] in prio), reverse=True)
+    return dict(ranked[:1000])
+
 def _acp_merge(incoming):
     """Merge per session by observed_at while the hook holds LOCK.
 
@@ -583,11 +593,19 @@ def _acp_merge(incoming):
         with open(ACP) as f:
             current = json.load(f)
     except (FileNotFoundError, ValueError, RecursionError):
-        return incoming  # no usable snapshot to protect
+        # No usable snapshot to protect; still record a legacy
+        # replacement boundary so later legacy writes order after it.
+        if "schema_version" not in incoming:
+            return dict(incoming, _legacy_boundary=incoming["collected_at"],
+                        _observed_tombstones={})
+        return incoming
     except OSError:
         return None  # can't establish order if the file can't be read
     if not isinstance(current, dict) or not _qi(current.get("collected_at")) \
             or not isinstance(current.get("sessions"), list):
+        if "schema_version" not in incoming:
+            return dict(incoming, _legacy_boundary=incoming["collected_at"],
+                        _observed_tombstones={})
         return incoming
     stored = {}
     for row in current["sessions"]:
@@ -597,8 +615,13 @@ def _acp_merge(incoming):
     raw_tomb = current.get("_observed_tombstones")
     tomb = {k: v for k, v in raw_tomb.items()
             if isinstance(k, str) and _qi(v)} if isinstance(raw_tomb, dict) else {}
+    boundary = current.get("_legacy_boundary")
+    boundary = boundary if _qi(boundary) else -1
     if "schema_version" not in incoming:
-        newest = max([current["collected_at"]]
+        # Guard legacy writes by the last accepted legacy replacement
+        # boundary too: a never-seen v1 row admitted below it must not
+        # reopen the door to a legacy payload from before it.
+        newest = max([current["collected_at"], boundary]
                      + [obs for _, obs in stored.values()] + list(tomb.values()))
         if incoming["collected_at"] <= newest:
             return None
@@ -618,12 +641,12 @@ def _acp_merge(incoming):
             if row_id not in incoming_ids:
                 tomb[row_id] = max(tomb.get(row_id, -1), obs,
                                    incoming["collected_at"])
+        departed = [row_id for row_id in stored if row_id not in incoming_ids]
         for row_id in incoming_ids:
             tomb.pop(row_id, None)
-        if len(tomb) > 1000:
-            tomb = dict(sorted(tomb.items(), key=lambda item: item[1],
-                               reverse=True)[:1000])
-        return dict(incoming, _observed_tombstones=tomb)
+        tomb = _acp_trim_tombstones(tomb, priority=departed)
+        return dict(incoming, _observed_tombstones=tomb,
+                    _legacy_boundary=incoming["collected_at"])
     merged, accepted = [], False
     for row in incoming["sessions"]:
         prior = stored.pop(row["id"], None)
@@ -661,12 +684,12 @@ def _acp_merge(incoming):
             # newer than that still lands; only an authoritative
             # legacy whole replacement raises marks to its boundary.
             tomb[row_id] = max(tomb.get(row_id, -1), old_obs)
+    departed = [row_id for row_id in stored if row_id not in merged_ids]
     for row_id in merged_ids:
         tomb.pop(row_id, None)
-    if len(tomb) > 1000:
-        tomb = dict(sorted(tomb.items(), key=lambda item: item[1],
-                           reverse=True)[:1000])
-    out = dict(incoming, sessions=merged, _observed_tombstones=tomb)
+    tomb = _acp_trim_tombstones(tomb, priority=departed)
+    out = dict(incoming, sessions=merged, _observed_tombstones=tomb,
+               _legacy_boundary=boundary)
     if merged:
         out["collected_at"] = out["as_of"] = min(r["observed_at"] for r in merged)
     return out

@@ -88,7 +88,10 @@ them as new; a legacy whole replacement raises every known ID's mark
 to its envelope boundary, so delayed rows from before an
 empty/schema-flip replacement cannot reappear, while never-seen
 sessions order purely per session and a pruned session's recovery
-sample newer than its own last observation still lands. An unversioned snapshot replaces the whole
+sample newer than its own last observation still lands. The last
+accepted legacy replacement boundary is persisted separately and
+guards later legacy writes even after a never-seen v1 row lands
+below it; tombstone cap eviction keeps just-departed IDs on ties. An unversioned snapshot replaces the whole
 snapshot only when newer than every stored row. All v1 rows have disabled action capabilities and no transcript
 or pending permissions; no daemon IDs or decision tokens are forwarded.
 A future control slice must negotiate adapter capabilities, keep queued send
