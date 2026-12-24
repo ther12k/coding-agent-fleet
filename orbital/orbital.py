@@ -1140,12 +1140,13 @@ body{padding-bottom:84px}
 <div id="acpTranscript"><div class="skel"></div></div>
 <div id="acpPerms"></div>
 <label class="mut" for="acpText">Steer — antre turn berikutnya (bukan injeksi tengah turn)</label>
-<textarea id="acpText" rows="3" placeholder="Pesan follow-up untuk session terpilih…"></textarea>
-<div class="actions"><input type="password" id="acpSendToken" placeholder="ACP send token (terpisah)" aria-label="ACP send token" style="flex:1">
-<button class="primary" id="acpSteer">Steer (antre)</button>
-<button id="acpInterrupt">Interrupt turn</button>
-<button class="danger" id="acpCancel">Cancel / close</button></div>
-<p><small class="mut" id="acpNote">Hanya session daemon acp_session yang bisa di-intercept; run one-turn tidak bisa. Approve/deny terikat request + action hash + expiry, deny-by-default, tidak pernah auto-approve.</small></p>
+<textarea id="acpText" rows="3" placeholder="Pesan follow-up untuk session terpilih…" disabled></textarea>
+<div class="actions"><input type="password" id="acpSendToken" placeholder="ACP send token (terpisah)" aria-label="ACP send token" style="flex:1" disabled>
+<button class="primary" id="acpSteer" disabled>Steer (antre)</button>
+<button id="acpInterrupt" disabled>Interrupt turn</button>
+<button class="danger" id="acpCancel" disabled>Cancel / close</button></div>
+<p><small class="mut" id="acpHealth">Memuat status backend ACP…</small></p>
+<small class="mut" id="acpNote" role="status"></small>
 </div></div></div></section>
 <button id="floatMailbox" aria-label="Buka panel mailbox">✉ Mailbox</button>
 <section class="board" id="mailboxPanel" aria-label="Mailbox panel"><div class="panel">
@@ -1303,11 +1304,12 @@ let acpCache=null,acpSel=null;
 const acpSess=()=>((acpCache&&acpCache.sessions)||[]).find(s=>s.id===acpSel)||null;
 function renderAcp(){const a=acpCache;if(!a)return;
 $('acpState').textContent=(a.state||'OFFLINE')+(a.as_of?' · '+new Date(a.as_of*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
-const ss=a.sessions||[];if(!ss.find(s=>s.id===acpSel))acpSel=ss.length?ss[0].id:null;
+const ss=a.sessions||[];if(ss.length&&!ss.some(s=>s.id===acpSel))acpSel=ss[0].id;
 $('acpRail').innerHTML=ss.length?ss.map(s=>`<button class="acpsess ${s.id===acpSel?'sel':''}" role="option" aria-selected="${s.id===acpSel}" data-acp="${esc(s.id)}"><b>${esc(s.label)}</b><small>${esc(s.adapter||'acp')} · ${esc(s.state)}${s.pending_permissions.length?' · ⚠ '+s.pending_permissions.length+' permission':''}</small></button>`).join('')
 :'<div class="empty"><b>Tidak ada session ACP</b>Session daemon tampil saat collector mengirim snapshot.</div>';
 document.querySelectorAll('[data-acp]').forEach(b=>b.onclick=()=>{acpSel=b.dataset.acp;renderAcp()});
 const s=acpSess(),live=!!a.backend_configured&&a.state==='FRESH',caps=s?s.capabilities:{};
+acpRenderDraft(s?s.id:null);
 $('acpTitle').textContent=s?s.label:'Session';
 $('acpSub').textContent=s?`${s.id} · ${s.adapter||'acp'} · ${s.state}`:'Pilih session di rail.';
 $('acpCaps').innerHTML=s?['steer','interrupt','cancel','permission'].map(k=>`<span class="chip">${k}: ${caps[k]?'ya':'tidak'}</span>`).join(''):'';
@@ -1317,43 +1319,85 @@ $('acpTranscript').innerHTML=tr.length?tr.map(t=>`<div class="msg"><div class="a
 $('acpSteer').disabled=!(live&&caps.steer);$('acpText').disabled=!(live&&caps.steer);
 $('acpInterrupt').disabled=!(live&&caps.interrupt);$('acpCancel').disabled=!(live&&caps.cancel);
 $('acpSendToken').disabled=!a.backend_configured; // status-only reconcile needs auth+backend, not FRESH projection
-if(!a.backend_configured)$('acpNote').textContent='Backend intercept belum terkonfigurasi penuh (URL aman + send token + credential) — panel read-only jujur, tidak ada aksi palsu. Steer = antre turn berikutnya; one-turn tidak bisa di-intercept.';
-else if(a.state!=='FRESH')$('acpNote').textContent='Snapshot ACP '+a.state+' — aksi baru dinonaktifkan sampai data FRESH; cek status operasi unknown tetap bisa (status-only).';
+$('acpHealth').textContent=a.state==='OFFLINE'&&!a.backend_configured?'ACP offline — aksi dinonaktifkan.':!a.backend_configured?'Backend intercept belum terkonfigurasi penuh (URL aman + send token + credential) — panel read-only jujur.':a.state!=='FRESH'?'Snapshot ACP '+a.state+' — aksi baru dinonaktifkan sampai data FRESH; cek status operasi unknown tetap bisa (status-only).':'Approve/deny terikat request + action hash + expiry, deny-by-default. Hanya session daemon ACP yang bisa di-intercept; run one-turn tidak bisa.';
+acpRenderFeedback();
 const perms=s?s.pending_permissions||[]:[];
-$('acpPerms').innerHTML=perms.map((p,i)=>`<div class="approval"><div class="warn">⚠ Permission request — deny-by-default</div>
+const permHtml=perms.map((p,i)=>`<div class="approval"><div class="warn">⚠ Permission request — deny-by-default</div>
 <h3>${esc(p.tool)}</h3><p>${esc(p.summary)}</p>
 <div class="kv"><span>Request</span><b>${esc(p.request_id)}</b></div>
 <div class="kv"><span>Action hash</span><b>${esc(p.action_hash.slice(0,16))}…</b></div>
 <div class="kv"><span>Expiry</span><b>${new Date(p.expires_at*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})} WIB</b></div>
 <div class="actions"><button class="primary" data-perm="${i}" data-dec="approve" ${live&&caps.permission?'':'disabled'}>Approve</button>
 <button class="danger" data-perm="${i}" data-dec="deny" ${live&&caps.permission?'':'disabled'}>Deny</button></div></div>`).join('');
-document.querySelectorAll('[data-perm]').forEach(b=>b.onclick=()=>{const p=perms[+b.dataset.perm];
-acpAction({action:b.dataset.dec,request_id:p.request_id,action_hash:p.action_hash,expires_at:p.expires_at})});
 const ops=a.operations||[]; // durable unknown independent of session list/selection
-if(ops.length)$('acpPerms').innerHTML+=ops.map(o=>`<div class="approval"><div class="warn">◷ Operasi ${esc(o.state)} — hasil belum pasti</div>
+$('acpPerms').innerHTML=permHtml+ops.map(o=>`<div class="approval"><div class="warn">◷ Operasi ${esc(o.state)} — hasil belum pasti</div>
 <h3>${esc(o.action)}${o.request_id?' · '+esc(o.request_id):''}</h3><p>Session ${esc(o.session_id||'-')}</p>
 <p>Aksi mungkin sudah jalan di backend. Cek status saja — tidak mengirim aksi baru.</p>
 <div class="kv"><span>Operation</span><b>${esc(o.operation_id.slice(0,8))}…</b></div>
 <div class="actions"><button data-reconcile="${esc(o.operation_id)}" ${a.backend_configured?'':'disabled'}>Cek status (reconcile)</button></div></div>`).join('');
-document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>acpReconcile(b.dataset.reconcile))}
-function acpClearPending(operation_id){let pend={};try{pend=JSON.parse(sessionStorage.getItem('orbitalAcpPending')||'{}')}catch(e){pend={}}
+document.querySelectorAll('[data-perm]').forEach(b=>b.onclick=()=>{const p=perms[+b.dataset.perm];
+acpAction({action:b.dataset.dec,request_id:p.request_id,action_hash:p.action_hash,expires_at:p.expires_at})});
+document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>{
+const op=ops.find(o=>o.operation_id===b.dataset.reconcile);
+if(op)acpReconcile(op.operation_id,op.session_id)})}
+let acpDraftView=null;const acpFeedbacks=new Map();
+const acpInFlight=new Set(),acpDrafts=new Map();
+function acpRenderDraft(session_id){if(session_id===acpDraftView)return;
+acpDraftView=session_id;$('acpText').value=acpDrafts.get(session_id)?.text??''}
+function acpRenderFeedback(){
+// Receipts are keyed per operation: overlapping status checks across
+// sessions must not discard each other's terminal outcome. The
+// status-only operation list spans sessions, so its receipts do too;
+// view-only notes stay with their session.
+$('acpNote').textContent=[...acpFeedbacks.values()]
+.filter(f=>f.message&&(f.operation_id||f.view===acpSel))
+.map(f=>f.message).join('\n')}
+function acpTrimFeedbacks(keep){while(acpFeedbacks.size>8){
+const oldest=[...acpFeedbacks.keys()].find(k=>acpFeedbacks.get(k)!==keep);
+if(oldest===undefined)break;acpFeedbacks.delete(oldest)}}
+function acpBeginFeedback(operation_id=null){const key=operation_id||('view:'+acpSel);
+const f={view:acpSel,operation_id,message:''};acpFeedbacks.delete(key);acpFeedbacks.set(key,f);
+acpTrimFeedbacks(f);acpRenderFeedback();return f}
+function acpSetFeedback(f,message){f.message=message;
+// An in-flight entry may have been evicted by newer checks while its
+// request was pending; settling re-inserts it so the terminal receipt
+// is never silently dropped, then the cap trims older receipts.
+const key=f.operation_id||('view:'+f.view);
+if(acpFeedbacks.get(key)!==f){acpFeedbacks.delete(key);acpFeedbacks.set(key,f);acpTrimFeedbacks(f)}
+acpRenderFeedback()}
+function acpClearPending(operation_id,confirmed=false){let pend={};try{pend=JSON.parse(sessionStorage.getItem('orbitalAcpPending')||'{}')}catch(e){pend={}}
+// Each edit replaces its session's draft and drops the submitted operation binding.
+for(const [session_id,draft] of acpDrafts)if(draft.operation_id===operation_id){
+if(!confirmed){delete draft.operation_id;continue}
+acpDrafts.delete(session_id);
+if(acpDraftView===session_id&&$('acpText').value===draft.text)$('acpText').value=''}
 let changed=false;for(const k of Object.keys(pend))if(pend[k]===operation_id){delete pend[k];changed=true}
-if(changed)sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend));return changed}
+if(changed)sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend))}
 function acpTerminalFor(d,req){return d&&(d.operation_id===req||d.requested_operation_id===req)}
-async function acpReconcile(operation_id){const tok=$('acpSendToken').value.trim();
-if(!tok){$('acpNote').textContent='× ACP send token terpisah wajib diisi — operator token saja tidak cukup.';return}
+async function acpReconcile(operation_id,session_id){if(acpInFlight.has(operation_id))return;
+const tok=$('acpSendToken').value.trim();
+const feedback=acpBeginFeedback(operation_id);
+const show=message=>acpSetFeedback(feedback,'Cek status · session '+(session_id||'—')+' · op '+operation_id.slice(0,8)+' — '+message);
+if(!tok){show('× ACP send token terpisah wajib diisi — operator token saja tidak cukup.');return}
+acpInFlight.add(operation_id);
 try{const r=await authFetch('/api/acp/reconcile',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Acp-Send':tok},body:JSON.stringify({operation_id})});
 const d=await r.json();
-if(d.state==='confirmed'&&acpTerminalFor(d,operation_id)){acpClearPending(operation_id);$('acpNote').textContent='✓ Terkonfirmasi backend (terminal) — tidak ada aksi baru dikirim.';loadAcp();return}
-if(d.state==='rejected'&&acpTerminalFor(d,operation_id)){acpClearPending(operation_id);$('acpNote').textContent='× Ditolak backend (rejected, terminal) — aksi tidak diterapkan, tidak ada aksi baru dikirim.';loadAcp();return}
-if(r.status===202||d.state==='unknown'||d.state==='pending'){$('acpNote').textContent='◷ Masih pending/unknown — cek status lagi nanti, jangan kirim aksi baru.';return}
+if(d.state==='confirmed'&&acpTerminalFor(d,operation_id)){acpClearPending(operation_id,true);show('✓ Terkonfirmasi backend (terminal) — tidak ada aksi baru dikirim.');loadAcp();return}
+if(d.state==='rejected'&&acpTerminalFor(d,operation_id)){acpClearPending(operation_id);show('× Ditolak backend (rejected, terminal) — aksi tidak diterapkan, tidak ada aksi baru dikirim.');loadAcp();return}
+if(r.status===202||d.state==='unknown'||d.state==='pending'){show('◷ Masih pending/unknown — cek status lagi nanti, jangan kirim aksi baru.');return}
 throw new Error(d.error||('HTTP '+r.status))}
-catch(e){$('acpNote').textContent='◷ Cek status belum pasti ('+e.message+') — operasi tetap tersimpan, coba lagi.'}}
-async function loadAcp(){try{const r=await authFetch('/api/acp');if(!r.ok)throw new Error('HTTP '+r.status);acpCache=await r.json();renderAcp()}
-catch(e){acpCache=null;$('acpState').textContent='OFFLINE';$('acpRail').innerHTML='<div class="empty"><b>ACP offline</b>Endpoint belum tersedia ('+esc(e.message)+').</div>'}}
-async function acpAction(extra){const s=acpSess();if(!s)return;
+catch(e){show('◷ Cek status belum pasti ('+e.message+') — operasi tetap tersimpan, coba lagi.')}
+finally{acpInFlight.delete(operation_id)}}
+let acpRefreshGeneration=0;
+async function loadAcp(){const generation=++acpRefreshGeneration;
+try{const r=await authFetch('/api/acp');if(!r.ok)throw new Error('HTTP '+r.status);
+const projection=await r.json();if(generation!==acpRefreshGeneration)return;
+acpCache=projection;renderAcp()}
+catch(e){if(generation!==acpRefreshGeneration)return;
+acpCache={state:'OFFLINE',backend_configured:false,sessions:[]};renderAcp();$('acpRail').innerHTML='<div class="empty"><b>ACP offline</b>Endpoint belum tersedia ('+esc(e.message)+').</div>'}}
+async function acpAction(extra){const s=acpSess();if(!s||(extra.action==='steer'&&!extra.text.trim()))return;
 const tok=$('acpSendToken').value.trim();
-if(!tok){$('acpNote').textContent='× ACP send token terpisah wajib diisi — operator token saja tidak cukup.';return}
+if(!tok){acpSetFeedback(acpBeginFeedback(),'× ACP send token terpisah wajib diisi — operator token saja tidak cukup.');return}
 const body={session_id:s.id,...extra};
 // One durable operation_id per intent: a retry after pending/unknown
 // reuses the SAME identity so the server reconciles instead of re-sending.
@@ -1361,21 +1405,29 @@ const pendKey=JSON.stringify(body);
 let pend={};try{pend=JSON.parse(sessionStorage.getItem('orbitalAcpPending')||'{}')}catch(e){pend={}}
 if(!pend[pendKey])pend[pendKey]=(crypto.randomUUID?crypto.randomUUID():'op-'+Date.now()+'-'+Math.random().toString(36).slice(2));
 body.operation_id=pend[pendKey];
+// Serialize requests for the same identity before they can replace its feedback.
+if(acpInFlight.has(body.operation_id))return;
 sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend));
 if(!confirm('Aksi '+body.action+' ke session '+s.label+'?'+(body.action==='steer'?'\nSteer antre turn berikutnya.':'')))return;
+if(body.action==='steer')acpDrafts.set(s.id,{text:body.text,operation_id:body.operation_id});
+const feedback=acpBeginFeedback(body.operation_id);
+acpInFlight.add(body.operation_id);
+const show=message=>acpSetFeedback(feedback,(body.request_id?body.request_id+' · ':'')+'session '+body.session_id+' · op '+body.operation_id.slice(0,8)+' · '+body.action+' — '+message);
 try{const r=await authFetch('/api/acp/action',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Acp-Send':tok},body:JSON.stringify(body)});
 const d=await r.json();
 if(r.status===202||d.state==='unknown'||d.state==='pending'){
-$('acpNote').textContent='◷ pending/unknown: '+body.action+' mungkin sudah jalan di backend — jangan kirim aksi baru; klik aksi yang sama untuk reconcile dengan operation_id yang sama ('+body.operation_id.slice(0,8)+'…).';return}
+show('◷ pending/unknown: '+body.action+' mungkin sudah jalan di backend — jangan kirim aksi baru; klik aksi yang sama untuk reconcile dengan operation_id yang sama ('+body.operation_id.slice(0,8)+'…).');return}
 if(d.state==='rejected'&&acpTerminalFor(d,body.operation_id)){acpClearPending(body.operation_id);
-$('acpNote').textContent='× Ditolak backend (rejected, terminal): '+body.action+' tidak diterapkan — klik lagi adalah operasi baru.';loadAcp();return}
-if(d.state==='confirmed'&&acpTerminalFor(d,body.operation_id)){acpClearPending(body.operation_id);
-$('acpNote').textContent=d.deduped?'✓ Sudah terkonfirmasi sebelumnya (deduped, terminal) — tidak ada aksi baru dikirim.':'Terkirim ke backend ACP: '+body.action+' · audit '+(d.id||'ok');
-if(body.action==='steer')$('acpText').value='';loadAcp();return}
+show('× Ditolak backend (rejected, terminal): '+body.action+' tidak diterapkan — klik lagi adalah operasi baru.');loadAcp();return}
+if(d.state==='confirmed'&&acpTerminalFor(d,body.operation_id)){acpClearPending(body.operation_id,true);
+show(d.deduped?'✓ Sudah terkonfirmasi sebelumnya (deduped, terminal) — tidak ada aksi baru dikirim.':'Terkirim ke backend ACP: '+body.action+' · audit '+(d.id||'ok'));
+loadAcp();return}
 throw new Error(d.error||('HTTP '+r.status+' state '+(d.state||'?')))}
-catch(e){$('acpNote').textContent='◷ pending/unknown: hasil '+body.action+' belum pasti ('+e.message+') — klik aksi yang sama untuk reconcile, operation_id sama dipakai ulang.'}}
+catch(e){show('◷ pending/unknown: hasil '+body.action+' belum pasti ('+e.message+') — klik aksi yang sama untuk reconcile, operation_id sama dipakai ulang.')}
+finally{acpInFlight.delete(body.operation_id)}}
 $('acpSendToken').value=sessionStorage.getItem('orbitalAcpSend')||'';
 $('acpSendToken').onchange=e=>sessionStorage.setItem('orbitalAcpSend',e.target.value);
+$('acpText').oninput=e=>{if(acpDraftView!==null)acpDrafts.set(acpDraftView,{text:e.target.value})};
 $('acpSteer').onclick=()=>acpAction({action:'steer',text:$('acpText').value});
 $('acpInterrupt').onclick=()=>acpAction({action:'interrupt'});
 $('acpCancel').onclick=()=>acpAction({action:'cancel'});

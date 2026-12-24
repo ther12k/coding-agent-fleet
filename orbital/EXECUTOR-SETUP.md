@@ -87,9 +87,9 @@ ops** (`Hub.reconciliations()` / `Hub.reconcile(...)`, exposed on
 the same hub singleton as operator-token-gated
 `GET /api/hub/reconciliations` and `POST /api/hub/reconcile`
 with body `{op_id, resolution, confirm_terminated?}`; executor
-OFF returns 503), not
-automatic retry and not hub-restart recovery. A retained op blocks
-retry/takeover until an operator resolves it as `applied`
+OFF returns 503). The SQLite store retains unresolved operations
+across restart. Restart does not resolve or replay them. A retained
+op blocks retry/takeover until an operator resolves it as `applied`
 (downstream effect confirmed) or `discarded` (confirmed no
 effect/superseded). Clearing `unknown` or terminal `in_progress`
 entries additionally requires the literal attestation
@@ -99,6 +99,31 @@ submit — quiescence, not merely "no effect observed").
 overrides live proof: an op active on this hub, or a foreign
 owner with a fresh liveness heartbeat, still 409s. See
 `EXECUTOR-CONTRACT.md` for the full rules.
+
+## Offline qualification rehearsal
+
+From the repository root, run the local test suite (Python 3 and
+Node.js). The tests use temporary stores, synthetic tokens, and local
+fake managers; do not set `ORBITAL_EXECUTOR=1` in a service, point at a
+real ACP manager, or reuse a production database for this rehearsal.
+
+```bash
+python3 -m unittest discover -s orbital -p 'test_*.py' -v
+```
+
+Record the commit, runtime versions, results/skips, and any deviation:
+
+| Evidence | Local fixture assertion | Not established offline |
+|---|---|---|
+| Admission/config | The real wrapper rejects a missing adapter command without starting a subprocess or retaining a drain marker; a valid admission carries one op identity into the wrapper. | Real Pi version, negotiation, and session start. |
+| Ownership turnover | A stale epoch cannot call the fake manager. A late response cannot overwrite a new owner's session state. | Real agent-side behavior during ownership change. |
+| Lost acknowledgment/restart | Reopening the database retains `unknown`; retry and takeover cannot dispatch before reconciliation. | Actual remote effect or quiescence after loss. |
+| Reconciliation | Read/status and resolve use the authenticated shared hub; unknown outcomes require literal termination attestation. | Truth of a production attestation. |
+| UI controls | Fixture receipts distinguish confirmed/rejected/unknown; unconfigured or stale view cannot start new actions. | Real steer/interrupt/cancel and permission decisions. |
+
+A passing rehearsal is not live qualification or authorization to
+activate the executor. Run the live checklist only in a separately
+authorized environment.
 
 ## Live proof checklist (before trusting a node)
 

@@ -100,9 +100,10 @@ turn without invoking close or kill. Bidirectional permissions require
 turn-scoped, expiring decisions bound to the daemon's pending request; the
 read-only status feed cannot grant them.
 
-## Deploy
+## Deploy (separate operator approval)
+These are reference commands, not a rollout step for a PR or a local test.
 ```bash
-mkdir -p /opt/orbital && cp orbital.py /opt/orbital/
+mkdir -p /opt/orbital && cp orbital.py hub.py pi_adapter.py /opt/orbital/
 printf 'ORBITAL_HOOK_TOKEN=...\nORBITAL_OPERATOR_TOKEN=...\n' > /opt/orbital/orbital.env
 chmod 600 /opt/orbital/orbital.env
 sudo cp orbital.service /etc/systemd/system/
@@ -120,7 +121,8 @@ bukan bagian merge — executor tetap OFF sampai operator mengaktifkan.
 ## Test
 From the repository root:
 ```bash
-python3 -m unittest discover -s orbital -v
+# Install Node.js to include the console JS tests.
+python3 -m unittest discover -s orbital -p 'test_*.py' -v
 ```
 
 ## Rollback
