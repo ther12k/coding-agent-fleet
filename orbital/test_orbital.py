@@ -1558,6 +1558,13 @@ const authFetch=async(url,opt)=>{
  assert.match($('acpNote').textContent,/Terkonfirmasi|Terkirim ke backend/);
  assert.equal($('acpText').value,'new draft');
  assert.equal(posts,3);
+ // Cap eviction: hold A in flight while 8 newer checks settle, then
+ // A's terminal receipt must re-insert and stay visible.
+ mode='delay';const held=acpReconcile('op-held-a','s1');
+ mode='rejected';
+ for(let i=0;i<8;i++)await acpReconcile('op-fill-'+i,'s2');
+ delayed();await held;
+ assert.match($('acpNote').textContent,/op op-held-.*Terkonfirmasi/);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         r = subprocess.run([node, "-e", script], capture_output=True,

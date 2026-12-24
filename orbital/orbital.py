@@ -1352,11 +1352,19 @@ function acpRenderFeedback(){
 $('acpNote').textContent=[...acpFeedbacks.values()]
 .filter(f=>f.message&&(f.operation_id||f.view===acpSel))
 .map(f=>f.message).join('\n')}
+function acpTrimFeedbacks(keep){while(acpFeedbacks.size>8){
+const oldest=[...acpFeedbacks.keys()].find(k=>acpFeedbacks.get(k)!==keep);
+if(oldest===undefined)break;acpFeedbacks.delete(oldest)}}
 function acpBeginFeedback(operation_id=null){const key=operation_id||('view:'+acpSel);
 const f={view:acpSel,operation_id,message:''};acpFeedbacks.delete(key);acpFeedbacks.set(key,f);
-while(acpFeedbacks.size>8)acpFeedbacks.delete(acpFeedbacks.keys().next().value);
-acpRenderFeedback();return f}
-function acpSetFeedback(f,message){f.message=message;acpRenderFeedback()}
+acpTrimFeedbacks(f);acpRenderFeedback();return f}
+function acpSetFeedback(f,message){f.message=message;
+// An in-flight entry may have been evicted by newer checks while its
+// request was pending; settling re-inserts it so the terminal receipt
+// is never silently dropped, then the cap trims older receipts.
+const key=f.operation_id||('view:'+f.view);
+if(acpFeedbacks.get(key)!==f){acpFeedbacks.delete(key);acpFeedbacks.set(key,f);acpTrimFeedbacks(f)}
+acpRenderFeedback()}
 function acpClearPending(operation_id,confirmed=false){let pend={};try{pend=JSON.parse(sessionStorage.getItem('orbitalAcpPending')||'{}')}catch(e){pend={}}
 // Each edit replaces its session's draft and drops the submitted operation binding.
 for(const [session_id,draft] of acpDrafts)if(draft.operation_id===operation_id){
