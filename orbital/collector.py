@@ -109,6 +109,11 @@ def queue_snapshot(now=None):
         jobs = raw["jobs"]
     except Exception:
         return None
+    # Producer timestamp drives freshness (old state ages to STALE);
+    # heartbeat age is sampled AT that timestamp and the projection
+    # adds elapsed since collected_at, so age = now-last_heartbeat
+    # exactly, never double-counted and never FRESH-forever.
+    producer_ts = _producer_ts(raw, path, now)
     if not isinstance(jobs, list) or any(not isinstance(j, dict) for j in jobs):
         return None
     counts, out = {}, []
@@ -133,7 +138,7 @@ def queue_snapshot(now=None):
              "lease_until": _int(j.get("lease_until"))}
         if j.get("status") == "running" and o["lease_until"]:
             # lease = last heartbeat + 1800s in queue.py
-            o["heartbeat_age_s"] = max(0, now - (o["lease_until"] - 1800))
+            o["heartbeat_age_s"] = max(0, producer_ts - (o["lease_until"] - 1800))
         if j.get("result"):
             o["result"] = str(j["result"])[:500]
         out.append(o)
@@ -147,10 +152,7 @@ def queue_snapshot(now=None):
     except Exception:
         load1, avail, tmp = 0, 0, 0
     level = 2 if (load1 > 20 or avail < 1 or tmp > 95) else 1 if (load1 > 12 or avail < 1.5 or tmp > 85) else 0
-    # collected_at is THIS collection instant: heartbeat_age_s is
-    # computed at `now`, and the projection adds elapsed since
-    # collected_at -- a producer/file timestamp here double-counts.
-    return {"collected_at": now,
+    return {"collected_at": producer_ts,
             "counts": {k: counts.get(k, 0) for k in ("queued", "running", "suspect", "done", "failed", "cancelled")},
             "capacity": {"native_used": native, "external_used": external, "slots_used": native,
                          "max_running": 6, "external_cap": 4, "worker_cap": 4,

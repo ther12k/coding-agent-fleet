@@ -394,6 +394,41 @@ class QueueProjection(unittest.TestCase):
         self.assertNotIn("claim_token", json.dumps(q))
         self.assertIsNotNone(orbital.validate_queue(q))
 
+class QueueStaleProducer(unittest.TestCase):
+    def test_old_producer_stale_and_age_exact_no_double_count(self):
+        # Dot P2: polling an old state file must age to STALE, never
+        # FRESH-forever; heartbeat age stays now-last_heartbeat exact.
+        import tempfile as tf
+        old = int(time.time()) - 7200
+        with tf.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"collected_at": old, "jobs": [
+                {"id": "j1", "dedupe": "d", "owner_thread": "o",
+                 "priority": 1, "category": "worker", "title": "T",
+                 "status": "running", "created": 1, "attempts": 1,
+                 "owner_dispatcher": "disp",
+                 "lease_until": old + 900}]}, f)  # heartbeat = old-900
+            path = f.name
+        os.environ["ORBITAL_QUEUE_STATE"] = path
+        old_queue = orbital.QUEUE
+        try:
+            for _ in range(2):  # repeated polls stay STALE
+                q = collector.queue_snapshot(now=old + 7200)
+                self.assertEqual(q["collected_at"], old)
+                self.assertEqual(q["jobs"][0]["heartbeat_age_s"], 900)
+                with tf.NamedTemporaryFile("w", suffix=".json",
+                                           delete=False) as qf:
+                    json.dump(q, qf); qpath = qf.name
+                orbital.QUEUE = qpath
+                try:
+                    proj = orbital.queue_projection(now=old + 7200)
+                finally:
+                    orbital.QUEUE = old_queue; os.unlink(qpath)
+                self.assertEqual(proj["state"], "STALE")
+                # (old+7200) - (old-900) = 8100, no double count
+                self.assertEqual(proj["jobs"][0]["heartbeat_age_s"], 8100)
+        finally:
+            del os.environ["ORBITAL_QUEUE_STATE"]; os.unlink(path)
+
 class QueueHttp(HttpAuthDecision):
     def test_queue_auth_and_hook_roundtrip(self):
         code, _ = self.req("GET", "/api/queue")
