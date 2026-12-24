@@ -50,9 +50,12 @@ accepted ACP snapshot ages normally. No service or executor configuration
 is changed.
 
 `GET /api/acp` with the operator token returns the `schema_version: 1` snapshot,
-if present. `as_of` is the oldest session read-start in the batch, not
-batch start, command completion or poll time, so a delayed collector
-cannot overwrite a newer observation. Each `vm_status` carries:
+if present. `as_of` is the oldest session observation in the batch. Status reads
+of one session are serialized across collector processes with an flock
+held for the whole call and stamped at completion under the lock, so
+stamp order matches sample order and a delayed collector cannot
+overwrite a newer observation; lock contention past the wait budget
+omits ACP rather than guessing an order. Each `vm_status` carries:
 
 - `lifecycle` and `error_class`, using the VM status vocabulary; no raw errors.
 - The upstream `last_activity_at`, `turn_started_at`, `turn_elapsed_seconds`,

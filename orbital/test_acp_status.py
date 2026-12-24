@@ -419,6 +419,28 @@ class AcpStatusHttp(unittest.TestCase):
             self.assertEqual([row["id"] for row in view["sessions"]], ["astra-test"])
             self.assertEqual(view["sessions"][0]["observed_at"], base + 40)
 
+    def test_empty_legacy_snapshot_cannot_be_rolled_back(self):
+        base = int(time.time()) - 120
+        with hook_server() as req:
+            v1 = {"schema_version": 1, "collected_at": base + 20, "sessions": [
+                {"id": "sol-test", "label": "sol-test", "adapter": "pi",
+                 "observed_at": base + 20, "vm_status": vm_status()}]}
+            code, receipt = req("/hook", good_feed(acp=v1), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            empty = {"collected_at": base + 30, "sessions": []}
+            code, receipt = req("/hook", good_feed(acp=empty), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            # Legacy sol from before the empty snapshot must not move
+            # the envelope backward or restore its cancel flag.
+            older = good_acp(collected_at=base + 25)
+            older["sessions"][0].update(id="sol-test", label="sol-test",
+                                        adapter="pi")
+            code, receipt = req("/hook", good_feed(acp=older), **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual(view["as_of"], base + 30)
+            self.assertEqual(view["sessions"], [])
+
     def test_direct_hook_rejects_mismatched_session_identity(self):
         with hook_server() as req:
             for overrides, adapter in (({"name": "someone-else"}, "pi"),
@@ -465,8 +487,8 @@ class AcpStatusCollector(unittest.TestCase):
     @patch.dict(os.environ, {"ORBITAL_ACP_SESSION": "/tmp/manager",
                              "ORBITAL_ACP_MONITOR_SESSIONS": "sol-test astra-test"})
     def test_envelope_orders_by_oldest_observation_not_batch_start(self):
-        # Overlapping collectors: sol-test read starts at NOW, astra-test
-        # read starts at NOW+30 (read-start stamps, not completion). Its envelope must order at
+        # Serialized reads: sol-test completes at NOW, astra-test at
+        # NOW+30; envelope orders at the oldest completion stamp. Its envelope must order at
         # NOW (oldest observation), so a snapshot that observed sol-test
         # newer than NOW cannot be overwritten by this delayed batch even
         # though the batch finished last.
@@ -488,6 +510,28 @@ class AcpStatusCollector(unittest.TestCase):
         ]):
             self.assertIsNone(collector._safe(collector.acp_snapshot))
             self.assertIsNone(collector._safe(collector.acp_snapshot))
+
+    @patch.dict(os.environ, {"ORBITAL_ACP_SESSION": "/tmp/manager",
+                             "ORBITAL_ACP_MONITOR_SESSIONS": "sol-test"})
+    def test_same_session_read_lock_contention_omits_acp(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.multiple(collector, BASE=tmp, _ACP_LOCK_WAIT=0.2):
+            handle = open(os.path.join(tmp, ".acp-read-sol-test.lock"), "a+")
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                with patch.object(collector.subprocess, "run") as run:
+                    self.assertIsNone(collector.acp_snapshot())
+                    run.assert_not_called()
+            finally:
+                handle.close()
+            # Lock released: the read proceeds and stamps completion.
+            with patch.object(collector.subprocess, "run", return_value=
+                    subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(vm_status()))), \
+                 patch.object(collector.time, "time", return_value=NOW):
+                payload = collector.acp_snapshot()
+            self.assertEqual(payload["sessions"][0]["observed_at"], NOW)
 
     def run_collector(self, run, *, queue=None, mailbox=None, acp=None):
         with tempfile.TemporaryDirectory() as tmp, \

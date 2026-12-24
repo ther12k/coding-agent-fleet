@@ -594,8 +594,8 @@ def _acp_merge(incoming):
     tomb = {k: v for k, v in raw_tomb.items()
             if isinstance(k, str) and _qi(v)} if isinstance(raw_tomb, dict) else {}
     if "schema_version" not in incoming:
-        newest = max([obs for _, obs in stored.values()] + list(tomb.values()),
-                     default=current["collected_at"])
+        newest = max([current["collected_at"]]
+                     + [obs for _, obs in stored.values()] + list(tomb.values()))
         if incoming["collected_at"] <= newest:
             return None
         # Preserve ordering high-water marks across the replacement:

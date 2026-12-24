@@ -2,7 +2,8 @@
 """ORBITAL feed collector (VM, scheduler fallback 15m).
 Kumpulkan PR terbuka nyata via gh, POST ke Oracle /hook (Bearer dari hook.env 600).
 Tidak realtime, tidak invent data: skor Dot/Gemini hanya dari scores.json lokal bila ada."""
-import json, os, re, subprocess, sys, time
+import fcntl, json, os, re, subprocess, sys, time
+from contextlib import contextmanager
 BASE = os.path.dirname(os.path.abspath(__file__))
 # Config via env only (no environment-specific defaults in repo):
 # ORBITAL_REPOS='[["Name","owner/repo"],...]'  ORBITAL_SSH_TARGET=user@host
@@ -195,6 +196,38 @@ def mailbox_snapshot(now=None):
     # Producer timestamp, not polling time: stale mailbox ages to STALE.
     return {"collected_at": _producer_ts(raw, path, now), "messages": out}
 
+_ACP_LOCK_WAIT = 5.0  # seconds to wait for a same-session read lock
+
+@contextmanager
+def _acp_read_lock(name):
+    """Serialize status reads of one session across collector processes.
+
+    Neither read-start nor completion stamps order samples taken inside
+    overlapping calls. Holding an flock for the whole call makes sample
+    order and completion-stamp order agree; contention past the wait
+    budget omits ACP instead of guessing an order.
+    """
+    path = os.path.join(BASE, f".acp-read-{name}.lock")
+    try:
+        handle = open(path, "a+")
+    except OSError:
+        yield False
+        return
+    deadline = time.monotonic() + _ACP_LOCK_WAIT
+    try:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.05)
+        yield True
+    finally:
+        handle.close()
+
 def acp_snapshot():
     """Opt-in local VM status only; never invoke a mutation or send raw status."""
     manager = os.environ.get("ORBITAL_ACP_SESSION", "")
@@ -207,15 +240,16 @@ def acp_snapshot():
     rows = []
     observed = []
     for name in names:
-        # Stamp the read start, not command completion: the sample is
-        # captured somewhere inside the call, so start is the
-        # conservative ordering time. A command that samples idle then
-        # pauses before exiting cannot claim a later observation than
-        # a collector that sampled busy meanwhile.
-        observed.append(int(time.time()))
-        result = subprocess.run([sys.executable, os.path.abspath(os.path.expanduser(manager)),
-                                 "status", "--", name],
-                                capture_output=True, text=True, timeout=3, check=True)
+        with _acp_read_lock(name) as locked:
+            if not locked:
+                return None
+            result = subprocess.run([sys.executable, os.path.abspath(os.path.expanduser(manager)),
+                                     "status", "--", name],
+                                    capture_output=True, text=True, timeout=3, check=True)
+            # Stamp completion while still holding the read lock: the
+            # next collector cannot sample this session until we
+            # release, so stamp order matches sample order.
+            observed.append(int(time.time()))
         status = json.loads(result.stdout)
         if not isinstance(status, dict) or status.get("name") != name:
             return None
