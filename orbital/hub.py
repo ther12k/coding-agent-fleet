@@ -950,16 +950,20 @@ class Hub:
                 self._lease_fence(actor, "steer_claim", node_id, holder,
                                   epoch)
                 t = self.now()
-                while True:
-                    row = self.db.execute(
+                # Parked (unknown-session) rows stay QUEUED until the
+                # session is bound to this node: claim skips them
+                # without starving later eligible steers, TTL/kill/
+                # wrong-owner sweep still applies. No DELIVERED/ACKED
+                # receipt is ever minted for an unbound session.
+                for cand in self.db.execute(
                         "SELECT * FROM steer_inbox WHERE node_id=?"
-                        " AND status='QUEUED' ORDER BY created_at, rowid LIMIT 1",
-                        (node_id,)).fetchone()
-                    if row is None:
-                        self.db.commit()
-                        return None
-                    row = self._steer_sweep(row, t)
+                        " AND status='QUEUED'"
+                        " ORDER BY created_at, rowid",
+                        (node_id,)).fetchall():
+                    row = self._steer_sweep(cand, t)
                     if row["status"] != "QUEUED":
+                        continue
+                    if self._session_owner(row["session_id"]) != node_id:
                         continue
                     self.db.execute(
                         "UPDATE steer_inbox SET status='CLAIMED',"
@@ -974,6 +978,8 @@ class Hub:
                         (row["id"],)).fetchone()
                     self.db.commit()
                     return self._steer_receipt(row)
+                self.db.commit()
+                return None
             except Exception:
                 self.db.rollback(); raise
 
@@ -1004,8 +1010,8 @@ class Hub:
                 if row["node_id"] != node_id:
                     fail(409, "steer belongs to another node")
                 owner = self._session_owner(row["session_id"])
-                if owner is not None and owner != node_id:
-                    fail(409, "session bound to another node")
+                if owner != node_id:
+                    fail(409, "session not bound to this node")
                 if row["status"] != from_status:
                     fail(409, f"steer is {row['status']}, "
                               f"expected {from_status}")

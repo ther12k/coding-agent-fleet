@@ -30,6 +30,15 @@ class SteerHubTest(unittest.TestCase):
         self.clock = Clock()
         self.h = hubmod.Hub(self.db, no_adapter, now=self.clock)
         self.h.lease("node1", "holder1")
+        self.bind_session("sess1", "node1")
+
+    def bind_session(self, session, node):
+        with self.h.lock, self.h.db:
+            self.h.db.execute(
+                "INSERT INTO sessions VALUES(?,?,?,?,?)"
+                " ON CONFLICT(session_id) DO UPDATE SET"
+                " node_id=excluded.node_id",
+                (session, node, 1, "idle", self.clock.t))
 
     def enqueue(self, key="key-0001", text="steer left", ttl=900,
                 session="sess1", node="node1"):
@@ -178,14 +187,6 @@ class SteerHubTest(unittest.TestCase):
         self.assertTrue(self.h.revoke_operator_session(sess2["token"]))
         self.assertIsNone(self.h.validate_operator_session(sess2["token"]))
 
-    def bind_session(self, session, node):
-        with self.h.lock, self.h.db:
-            self.h.db.execute(
-                "INSERT INTO sessions VALUES(?,?,?,?,?)"
-                " ON CONFLICT(session_id) DO UPDATE SET"
-                " node_id=excluded.node_id",
-                (session, node, 1, "idle", self.clock.t))
-
     def test_session_ownership_enforced(self):
         # Known session bound to nodeA: enqueue for node1 rejected.
         self.bind_session("sessA", "nodeA")
@@ -207,6 +208,28 @@ class SteerHubTest(unittest.TestCase):
                                         "holder1", 1)
         self.assertEqual(cm.exception.code, 409)
         self.assertEqual(self.h.get_steer(b["id"])["status"], "CANCELLED")
+
+    def test_unknown_session_parked_until_bound(self):
+        # Unknown-only: enqueue ok, claim returns None, stays QUEUED,
+        # no receipt minted; bound to this node -> claimable.
+        a = self.enqueue(key="key-park1", session="sessU", text="parked")
+        b = self.enqueue(key="key-park2", session="sess1", text="ready")
+        got = self.h.claim_steer("operator", "node1", "holder1", 1)
+        self.assertEqual(got["id"], b["id"])  # head-of-queue no starve
+        self.assertEqual(self.h.get_steer(a["id"])["status"], "QUEUED")
+        self.assertIsNone(self.h.claim_steer("operator", "node1",
+                                             "holder1", 1))
+        self.bind_session("sessU", "node1")
+        got = self.h.claim_steer("operator", "node1", "holder1", 1)
+        self.assertEqual(got["id"], a["id"])
+        # Unbind (row removed) before deliver: transition fenced.
+        with self.h.lock, self.h.db:
+            self.h.db.execute("DELETE FROM sessions WHERE session_id=?",
+                              ("sessU",))
+        with self.assertRaises(hubmod.HubError) as cm:
+            self.h.mark_steer_delivered("operator", a["id"], "node1",
+                                        "holder1", 1)
+        self.assertEqual(cm.exception.code, 409)
 
     def test_audit_never_contains_text(self):
         self.enqueue(text="SECRET-STEER-TEXT")
@@ -364,13 +387,31 @@ class SteerHttpTest(unittest.TestCase):
 
     def test_deep_link_hash_selection_js(self):
         self.assertIn("hashSession", orbital.HTML)
-        self.assertIn("acpHashWanted", orbital.HTML)
         self.assertIn("tidak dialihkan ke session lain", orbital.HTML)
-        # hash target present -> selected; absent -> acpSel=null, the
-        # first-session default only runs without a hash target
-        self.assertIn("else acpSel=null", orbital.HTML)
-        self.assertIn("else if(ss.length&&!ss.some(s=>s.id===acpSel))"
-                      "acpSel=ss[0].id", orbital.HTML)
+        # Real JS harness over the shipped acpSelect: link target B
+        # present -> B; B disappears on refresh (A remains) -> null,
+        # never A; B reappears -> B again; no hash -> first default.
+        import re, shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        line = next((ln for ln in orbital.HTML.splitlines()
+                     if ln.startswith("const acpSelect=")), None)
+        self.assertIsNotNone(line)
+        script = line + """
+const A={id:'A'},B={id:'B'};
+const assert=require('assert');
+assert.strictEqual(acpSelect([A,B],'B',null),'B');
+assert.strictEqual(acpSelect([A],'B','B'),null);
+assert.strictEqual(acpSelect([A,B],'B',null),'B');
+assert.strictEqual(acpSelect([],'B',null),null);
+assert.strictEqual(acpSelect([A,B],null,null),'A');
+assert.strictEqual(acpSelect([A,B],null,'B'),'B');
+console.log('acpSelect ok');"""
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("acpSelect ok", r.stdout)
 
     def test_mobile_approval_band_css(self):
         self.assertIn("@media(max-width:430px)", orbital.HTML)

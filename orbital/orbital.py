@@ -1307,16 +1307,16 @@ catch(e){$('mbNote').textContent='× Gagal kirim: '+e.message}};
 let acpCache=null;
 const hashSession=()=>{if(typeof location==='undefined')return null;const m=location.hash.match(/^#session=([A-Za-z0-9_.%-]{1,128})$/);try{return m?decodeURIComponent(m[1]):null}catch(e){return null}};
 let acpHashWanted=hashSession(),acpSel=acpHashWanted;
+const acpSelect=(ss,wanted,current)=>{if(wanted)return ss.some(s=>s.id===wanted)?wanted:null;if(ss.length&&!ss.some(s=>s.id===current))return ss[0].id;return current};
 if(typeof addEventListener!=='undefined')addEventListener('hashchange',()=>{acpHashWanted=hashSession();if(acpHashWanted)acpSel=acpHashWanted;renderAcp()});
 const acpSess=()=>((acpCache&&acpCache.sessions)||[]).find(s=>s.id===acpSel)||null;
 function renderAcp(){const a=acpCache;if(!a)return;
 $('acpState').textContent=(a.state||'OFFLINE')+(a.as_of?' · '+new Date(a.as_of*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
 const ss=a.sessions||[];
-if(acpHashWanted){if(ss.some(s=>s.id===acpHashWanted)){acpSel=acpHashWanted;acpHashWanted=null}else acpSel=null}
-else if(ss.length&&!ss.some(s=>s.id===acpSel))acpSel=ss[0].id;
+acpSel=acpSelect(ss,acpHashWanted,acpSel);
 $('acpRail').innerHTML=(acpHashWanted?'<div class="empty"><b>Session deep-link tidak ditemukan</b>Target link tidak ada di projection saat ini — tidak dialihkan ke session lain.</div>':'')+(ss.length?ss.map(s=>`<button class="acpsess ${s.id===acpSel?'sel':''}" role="option" aria-selected="${s.id===acpSel}" data-acp="${esc(s.id)}"><b>${esc(s.label)}</b><small>${esc(s.adapter||'acp')} · ${esc(s.state)}${s.pending_permissions.length?' · ⚠ '+s.pending_permissions.length+' permission':''}</small></button>`).join('')
 :(acpHashWanted?'':'<div class="empty"><b>Tidak ada session ACP</b>Session daemon tampil saat collector mengirim snapshot.</div>'));
-document.querySelectorAll('[data-acp]').forEach(b=>b.onclick=()=>{acpHashWanted=null;acpSel=b.dataset.acp;renderAcp()});
+document.querySelectorAll('[data-acp]').forEach(b=>b.onclick=()=>{acpHashWanted=b.dataset.acp;acpSel=b.dataset.acp;if(typeof history!=='undefined')history.replaceState(null,'','#session='+encodeURIComponent(b.dataset.acp));renderAcp()});
 const s=acpSess(),live=!!a.backend_configured&&a.state==='FRESH',caps=s?s.capabilities:{};
 acpRenderDraft(s?s.id:null);
 $('acpTitle').textContent=s?s.label:'Session';
