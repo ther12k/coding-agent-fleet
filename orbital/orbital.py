@@ -1412,7 +1412,7 @@ if(!confirm('Aksi '+body.action+' ke session '+s.label+'?'+(body.action==='steer
 if(body.action==='steer')acpDrafts.set(s.id,{text:body.text,operation_id:body.operation_id});
 const feedback=acpBeginFeedback(body.operation_id);
 acpInFlight.add(body.operation_id);
-const show=message=>acpSetFeedback(feedback,body.request_id?body.request_id+' · '+message:message);
+const show=message=>acpSetFeedback(feedback,(body.request_id?body.request_id+' · ':'')+'session '+body.session_id+' · op '+body.operation_id.slice(0,8)+' · '+body.action+' — '+message);
 try{const r=await authFetch('/api/acp/action',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Acp-Send':tok},body:JSON.stringify(body)});
 const d=await r.json();
 if(r.status===202||d.state==='unknown'||d.state==='pending'){

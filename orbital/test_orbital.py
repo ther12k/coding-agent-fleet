@@ -1535,7 +1535,7 @@ const authFetch=async(url,opt)=>{
  await loadAcp();
  await acpAction({action:'steer',text:'one'});
  const rejected=$('acpNote').textContent;
- assert.match(rejected,/rejected, terminal/);
+ assert.match(rejected,/session s1 · op .{8} · steer — .*rejected, terminal/);
  projection={...projection,state:'STALE'};await loadAcp();
  assert.equal($('acpNote').textContent,rejected);
  assert.match($('acpHealth').textContent,/STALE/);assert.equal($('acpSteer').disabled,true);
@@ -1555,7 +1555,7 @@ const authFetch=async(url,opt)=>{
  $('acpText').value='new draft';delayed();await old;
  // Overlapping terminal receipts are both retained, keyed per operation.
  assert.match($('acpNote').textContent,/session s2 · op op-newer.*rejected/);
- assert.match($('acpNote').textContent,/Terkonfirmasi|Terkirim ke backend/);
+ assert.match($('acpNote').textContent,/session s1 · op .{8} · steer — .*Terkirim ke backend/);
  assert.equal($('acpText').value,'new draft');
  assert.equal(posts,3);
  // Cap eviction: hold A in flight while 8 newer checks settle, then
