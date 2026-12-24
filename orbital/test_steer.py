@@ -412,6 +412,10 @@ console.log('acpSelect ok');"""
                            text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("acpSelect ok", r.stdout)
+        # Banner only when wanted target actually missing (P3 R3):
+        # present target keeps wanted truthy but acpSel set -> no banner.
+        self.assertIn("acpHashWanted&&acpSel===null", orbital.HTML)
+        self.assertNotIn("innerHTML=(acpHashWanted?", orbital.HTML)
 
     def test_mobile_approval_band_css(self):
         self.assertIn("@media(max-width:430px)", orbital.HTML)

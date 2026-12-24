@@ -1314,13 +1314,13 @@ function renderAcp(){const a=acpCache;if(!a)return;
 $('acpState').textContent=(a.state||'OFFLINE')+(a.as_of?' · '+new Date(a.as_of*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
 const ss=a.sessions||[];
 acpSel=acpSelect(ss,acpHashWanted,acpSel);
-$('acpRail').innerHTML=(acpHashWanted?'<div class="empty"><b>Session deep-link tidak ditemukan</b>Target link tidak ada di projection saat ini — tidak dialihkan ke session lain.</div>':'')+(ss.length?ss.map(s=>`<button class="acpsess ${s.id===acpSel?'sel':''}" role="option" aria-selected="${s.id===acpSel}" data-acp="${esc(s.id)}"><b>${esc(s.label)}</b><small>${esc(s.adapter||'acp')} · ${esc(s.state)}${s.pending_permissions.length?' · ⚠ '+s.pending_permissions.length+' permission':''}</small></button>`).join('')
-:(acpHashWanted?'':'<div class="empty"><b>Tidak ada session ACP</b>Session daemon tampil saat collector mengirim snapshot.</div>'));
+$('acpRail').innerHTML=((acpHashWanted&&acpSel===null)?'<div class="empty"><b>Session deep-link tidak ditemukan</b>Target link tidak ada di projection saat ini — tidak dialihkan ke session lain.</div>':'')+(ss.length?ss.map(s=>`<button class="acpsess ${s.id===acpSel?'sel':''}" role="option" aria-selected="${s.id===acpSel}" data-acp="${esc(s.id)}"><b>${esc(s.label)}</b><small>${esc(s.adapter||'acp')} · ${esc(s.state)}${s.pending_permissions.length?' · ⚠ '+s.pending_permissions.length+' permission':''}</small></button>`).join('')
+:((acpHashWanted&&acpSel===null)?'':'<div class="empty"><b>Tidak ada session ACP</b>Session daemon tampil saat collector mengirim snapshot.</div>'));
 document.querySelectorAll('[data-acp]').forEach(b=>b.onclick=()=>{acpHashWanted=b.dataset.acp;acpSel=b.dataset.acp;if(typeof history!=='undefined')history.replaceState(null,'','#session='+encodeURIComponent(b.dataset.acp));renderAcp()});
 const s=acpSess(),live=!!a.backend_configured&&a.state==='FRESH',caps=s?s.capabilities:{};
 acpRenderDraft(s?s.id:null);
 $('acpTitle').textContent=s?s.label:'Session';
-$('acpSub').textContent=s?`${s.id} · ${s.adapter||'acp'} · ${s.state}`:(acpHashWanted?'Deep-link target tidak ditemukan — pilih session manual di rail.':'Pilih session di rail.');
+$('acpSub').textContent=s?`${s.id} · ${s.adapter||'acp'} · ${s.state}`:((acpHashWanted&&acpSel===null)?'Deep-link target tidak ditemukan — pilih session manual di rail.':'Pilih session di rail.');
 $('acpCaps').innerHTML=s?['steer','interrupt','cancel','permission'].map(k=>`<span class="chip">${k}: ${caps[k]?'ya':'tidak'}</span>`).join(''):'';
 const tr=s?s.transcript||[]:[];
 $('acpTranscript').innerHTML=tr.length?tr.map(t=>`<div class="msg"><div class="avatar">◉</div><div class="bubble">${esc(t)}</div></div>`).join('')
