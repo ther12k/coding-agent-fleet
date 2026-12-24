@@ -596,7 +596,22 @@ def _acp_merge(incoming):
     if "schema_version" not in incoming:
         newest = max([obs for _, obs in stored.values()] + list(tomb.values()),
                      default=current["collected_at"])
-        return incoming if incoming["collected_at"] > newest else None
+        if incoming["collected_at"] <= newest:
+            return None
+        # Preserve ordering high-water marks across the replacement:
+        # omitted stored rows tombstone at their observation, existing
+        # tombstones survive, so a delayed replay older than either
+        # cannot reappear as new after the schema flips back.
+        incoming_ids = {row["id"] for row in incoming["sessions"]}
+        for row_id, (_, obs) in stored.items():
+            if row_id not in incoming_ids:
+                tomb[row_id] = max(tomb.get(row_id, -1), obs)
+        for row_id in incoming_ids:
+            tomb.pop(row_id, None)
+        if len(tomb) > 1000:
+            tomb = dict(sorted(tomb.items(), key=lambda item: item[1],
+                               reverse=True)[:1000])
+        return dict(incoming, _observed_tombstones=tomb)
     merged, accepted = [], False
     for row in incoming["sessions"]:
         prior = stored.pop(row["id"], None)

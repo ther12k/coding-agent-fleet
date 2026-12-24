@@ -384,6 +384,41 @@ class AcpStatusHttp(unittest.TestCase):
             self.assertNotIn("astra-test", ids)
             self.assertNotEqual(view["state"], "INVALID")
 
+    def test_legacy_replacement_preserves_tombstone_ordering(self):
+        base = int(time.time()) - 120
+        def v1_astra(obs, lifecycle="busy"):
+            extra = {} if lifecycle == "busy" else {
+                "turn_started_at": None, "turn_elapsed_seconds": None,
+                "silence_seconds": 0, "silence_state": "ok"}
+            return {"schema_version": 1, "collected_at": obs, "sessions": [
+                {"id": "astra-test", "label": "astra-test", "adapter": "pi",
+                 "observed_at": obs,
+                 "vm_status": vm_status(name="astra-test",
+                                        lifecycle=lifecycle, **extra)}]}
+        with hook_server() as req:
+            code, receipt = req("/hook", good_feed(acp=v1_astra(base + 20)),
+                                **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            legacy = good_acp(collected_at=base + 30)
+            legacy["sessions"][0].update(id="sol-test", label="sol-test",
+                                          adapter="pi")
+            code, receipt = req("/hook", good_feed(acp=legacy), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            # Delayed v1 astra older than its tombstoned observation is
+            # ignored; legacy sol row retained, no stale FRESH astra.
+            code, receipt = req("/hook", good_feed(
+                acp=v1_astra(base + 10, "idle")), **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual([row["id"] for row in view["sessions"]], ["sol-test"])
+            # A genuinely newer v1 astra still lands after migration.
+            code, receipt = req("/hook", good_feed(acp=v1_astra(base + 40)),
+                                **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual([row["id"] for row in view["sessions"]], ["astra-test"])
+            self.assertEqual(view["sessions"][0]["observed_at"], base + 40)
+
     def test_direct_hook_rejects_mismatched_session_identity(self):
         with hook_server() as req:
             for overrides, adapter in (({"name": "someone-else"}, "pi"),
@@ -430,8 +465,8 @@ class AcpStatusCollector(unittest.TestCase):
     @patch.dict(os.environ, {"ORBITAL_ACP_SESSION": "/tmp/manager",
                              "ORBITAL_ACP_MONITOR_SESSIONS": "sol-test astra-test"})
     def test_envelope_orders_by_oldest_observation_not_batch_start(self):
-        # Overlapping collectors: this batch reads sol-test at NOW, then is
-        # delayed before astra-test at NOW+30. Its envelope must order at
+        # Overlapping collectors: sol-test read starts at NOW, astra-test
+        # read starts at NOW+30 (read-start stamps, not completion). Its envelope must order at
         # NOW (oldest observation), so a snapshot that observed sol-test
         # newer than NOW cannot be overwritten by this delayed batch even
         # though the batch finished last.

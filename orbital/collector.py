@@ -207,14 +207,15 @@ def acp_snapshot():
     rows = []
     observed = []
     for name in names:
+        # Stamp the read start, not command completion: the sample is
+        # captured somewhere inside the call, so start is the
+        # conservative ordering time. A command that samples idle then
+        # pauses before exiting cannot claim a later observation than
+        # a collector that sampled busy meanwhile.
+        observed.append(int(time.time()))
         result = subprocess.run([sys.executable, os.path.abspath(os.path.expanduser(manager)),
                                  "status", "--", name],
                                 capture_output=True, text=True, timeout=3, check=True)
-        # Order by observation, not batch start: the envelope is only as
-        # fresh as its oldest session read, so a delayed collector that
-        # read a session earlier cannot overwrite a newer observation
-        # just because its batch started (or finished) later.
-        observed.append(int(time.time()))
         status = json.loads(result.stdout)
         if not isinstance(status, dict) or status.get("name") != name:
             return None
