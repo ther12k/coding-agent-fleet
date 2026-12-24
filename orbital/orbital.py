@@ -574,9 +574,9 @@ def _acp_merge(incoming):
     dropped) leave an observed_at tombstone (newest 1000 kept) so a
     delayed replay cannot restore them as new. Legacy input replaces
     whole only when newer than every stored row and tombstone.
-    Departed IDs tombstone at the departure boundary (replacing
-    envelope / incoming batch maximum), so delayed rows from before
-    that boundary cannot reappear, while never-seen IDs order purely
+    Legacy whole replacement raises every known ID's mark to its
+    envelope boundary; ordinary v1 departure tombstones at the
+    session's own last observation. Never-seen IDs order purely
     per session.
     """
     try:
@@ -607,11 +607,15 @@ def _acp_merge(incoming):
         # tombstones survive, so a delayed replay older than either
         # cannot reappear as new after the schema flips back.
         incoming_ids = {row["id"] for row in incoming["sessions"]}
+        # Whole-snapshot boundary for every known ID: omitted rows and
+        # existing tombstones alike rise to the replacing envelope, so
+        # a second empty replacement still rejects delayed rows from
+        # before it. Never-seen IDs are unaffected.
+        for row_id in list(tomb):
+            if row_id not in incoming_ids:
+                tomb[row_id] = max(tomb[row_id], incoming["collected_at"])
         for row_id, (_, obs) in stored.items():
             if row_id not in incoming_ids:
-                # Departure boundary, not just last observation: an
-                # empty replacement at t+30 must also reject a delayed
-                # row for this ID observed at t+25.
                 tomb[row_id] = max(tomb.get(row_id, -1), obs,
                                    incoming["collected_at"])
         for row_id in incoming_ids:
@@ -650,10 +654,13 @@ def _acp_merge(incoming):
         merged.append(old_row if _qi(old_row.get("observed_at"))
                       else dict(old_row, observed_at=old_obs))
     merged_ids = {r["id"] for r in merged}
-    boundary = max(r["observed_at"] for r in incoming["sessions"])
     for row_id, (old_row, old_obs) in stored.items():
         if row_id not in merged_ids:
-            tomb[row_id] = max(tomb.get(row_id, -1), old_obs, boundary)
+            # Ordinary v1 departure (prune/evict/drop) tombstones at
+            # the session's own last observation, so a recovery sample
+            # newer than that still lands; only an authoritative
+            # legacy whole replacement raises marks to its boundary.
+            tomb[row_id] = max(tomb.get(row_id, -1), old_obs)
     for row_id in merged_ids:
         tomb.pop(row_id, None)
     if len(tomb) > 1000:

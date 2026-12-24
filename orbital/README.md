@@ -84,9 +84,11 @@ over legacy data. Sessions absent from a v1 batch are retained only within
 the 30-minute freshness window and the 50-row cap; legacy rows are never
 retained under a v1 envelope. Rows that leave the snapshot leave an
 `observed_at` tombstone (newest 1,000) so delayed replays cannot restore
-them as new at the departure boundary, so delayed rows from before
-an empty/schema-flip replacement cannot reappear, while never-seen
-sessions order purely per session. An unversioned snapshot replaces the whole
+them as new; a legacy whole replacement raises every known ID's mark
+to its envelope boundary, so delayed rows from before an
+empty/schema-flip replacement cannot reappear, while never-seen
+sessions order purely per session and a pruned session's recovery
+sample newer than its own last observation still lands. An unversioned snapshot replaces the whole
 snapshot only when newer than every stored row. All v1 rows have disabled action capabilities and no transcript
 or pending permissions; no daemon IDs or decision tokens are forwarded.
 A future control slice must negotiate adapter capabilities, keep queued send

@@ -454,11 +454,22 @@ class AcpStatusHttp(unittest.TestCase):
             self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
             view = req("/api/acp", **self.op)[1]
             self.assertEqual((view["as_of"], view["sessions"]), (base + 30, []))
+            # A second empty legacy replacement raises the boundary
+            # again: delayed v1 from between the two stays rejected.
+            code, receipt = req("/hook", good_feed(
+                acp={"collected_at": base + 40, "sessions": []}), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            delayed["collected_at"] = base + 35
+            delayed["sessions"][0]["observed_at"] = base + 35
+            code, receipt = req("/hook", good_feed(acp=delayed), **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual((view["as_of"], view["sessions"]), (base + 40, []))
             # A v1 row newer than the boundary still lands.
-            fresh = {"schema_version": 1, "collected_at": base + 40,
+            fresh = {"schema_version": 1, "collected_at": base + 50,
                      "sessions": [
                          {"id": "sol-test", "label": "sol-test",
-                          "adapter": "pi", "observed_at": base + 40,
+                          "adapter": "pi", "observed_at": base + 50,
                           "vm_status": vm_status()}]}
             code, receipt = req("/hook", good_feed(acp=fresh), **self.hook)
             self.assertEqual((code, receipt["acp"]), (200, True))
@@ -487,6 +498,33 @@ class AcpStatusHttp(unittest.TestCase):
                 view = req("/api/acp", **self.op)[1]
                 self.assertEqual({r["id"] for r in view["sessions"]},
                                  {"sol-test", "astra-test"})
+
+    def test_pruned_session_recovery_sample_still_lands(self):
+        now = int(time.time())
+        def row(name, obs):
+            return {"id": name, "label": name, "adapter": "pi",
+                    "observed_at": obs, "vm_status": vm_status(name=name)}
+        with hook_server() as req:
+            code, receipt = req("/hook", good_feed(acp={
+                "schema_version": 1, "collected_at": now - 1801,
+                "sessions": [row("sol-test", now - 1801)]}), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            # Astra-only batch prunes sol (outside freshness window).
+            code, receipt = req("/hook", good_feed(acp={
+                "schema_version": 1, "collected_at": now,
+                "sessions": [row("astra-test", now)]}), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual([r["id"] for r in view["sessions"]], ["astra-test"])
+            # Sol recovery sample newer than its own last observation
+            # lands despite the prune.
+            code, receipt = req("/hook", good_feed(acp={
+                "schema_version": 1, "collected_at": now - 1,
+                "sessions": [row("sol-test", now - 1)]}), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual({r["id"] for r in view["sessions"]},
+                             {"sol-test", "astra-test"})
 
     def test_direct_hook_rejects_mismatched_session_identity(self):
         with hook_server() as req:
