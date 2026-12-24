@@ -233,8 +233,19 @@ class Hub:
                 self.db.rollback(); raise
 
     def _heartbeat_txn(self, node_id, holder, epoch):
-            row = self._node(node_id)
+            try:
+                row = self._node(node_id)
+            except HubError:
+                row = None
             if row is None:
+                # Contract: unknown-node rejections are audited too.
+                safe_node = node_id if isinstance(node_id, str) \
+                    and NODE_RE.fullmatch(node_id) else None
+                safe_epoch = epoch if type(epoch) is int \
+                    and 1 <= epoch < 2**63 else None
+                self._audit(str(holder)[:64], "heartbeat", safe_node,
+                            None, safe_epoch, False, "unknown node")
+                self.db.commit()
                 raise HubError(404, "unknown node")
             if row["holder"] != holder or row["lease_epoch"] != epoch:
                 self._audit(holder, "heartbeat", node_id, None, epoch,
@@ -299,6 +310,20 @@ class Hub:
                         safe_epoch, False, msg)
         raise HubError(code, msg)
 
+    def record_rejection(self, actor, action, node_id, sid, epoch, detail):
+        """Audit a pre-Hub refusal (e.g. node-binding 403 at the HTTP
+        layer) with sanitized metadata only; no lease, no adapter."""
+        safe_action = action if isinstance(action, str) \
+            and action in ACTIONS | {"lease", "heartbeat"} else "command"
+        safe_node = node_id if isinstance(node_id, str) \
+            and NODE_RE.fullmatch(node_id) else None
+        safe_sid = sid if isinstance(sid, str) \
+            and SESSION_RE.fullmatch(sid) else None
+        safe_epoch = epoch if type(epoch) is int and 1 <= epoch < 2**63 else None
+        with self.lock, self.db:
+            self._audit(str(actor)[:64], safe_action, safe_node, safe_sid,
+                        safe_epoch, False, str(detail)[:200])
+
     def command(self, actor, action, node_id, epoch, session_id=None,
                 text=None):
         if not isinstance(actor, str) or not actor.strip():
@@ -325,17 +350,21 @@ class Hub:
             self._reject(actor, action, node_id, session_id, epoch,
                          400, "send requires text")
         sid = session_id or ("s-" + uuid.uuid4().hex[:16])
-        # Per-session serialization locally; shared in-flight admission
-        # covers other Hub instances. Stop is close-after-completion,
-        # NOT an interrupt: busy session fails fast honest 409.
+        # Per-session admission is fail-fast for EVERY command: a busy
+        # session is honest 409, never queued behind the in-flight op
+        # (a queued duplicate would mint a new op_id and submit the
+        # same remote work twice). Shared in-flight admission covers
+        # other Hub instances. Stop wording stays close-after-
+        # completion, NOT an interrupt.
         slock = self._session_lock(sid)
         try:
-            if action == "stop" and not slock.acquire(blocking=False):
+            if not slock.acquire(blocking=False):
                 self._reject(actor, action, node_id, sid, epoch, 409,
                              "session busy: stop is close-after-completion,"
-                             " not interrupt; retry after in-flight op")
-            if action != "stop":
-                slock.acquire()
+                             " not interrupt; retry after in-flight op"
+                             if action == "stop" else
+                             "session busy: in-flight op;"
+                             " retry after it completes")
             try:
                 return self._command_locked(actor, action, node_id, epoch,
                                             sid, text)

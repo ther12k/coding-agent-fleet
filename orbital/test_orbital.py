@@ -394,6 +394,73 @@ class QueueProjection(unittest.TestCase):
         self.assertNotIn("claim_token", json.dumps(q))
         self.assertIsNotNone(orbital.validate_queue(q))
 
+class QueueStaleProducer(unittest.TestCase):
+    def test_old_producer_stale_and_age_exact_no_double_count(self):
+        # Dot P2: polling an old state file must age to STALE, never
+        # FRESH-forever; heartbeat age stays now-last_heartbeat exact.
+        import tempfile as tf
+        old = int(time.time()) - 7200
+        with tf.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"collected_at": old, "jobs": [
+                {"id": "j1", "dedupe": "d", "owner_thread": "o",
+                 "priority": 1, "category": "worker", "title": "T",
+                 "status": "running", "created": 1, "attempts": 1,
+                 "owner_dispatcher": "disp",
+                 "lease_until": old + 900}]}, f)  # heartbeat = old-900
+            path = f.name
+        os.environ["ORBITAL_QUEUE_STATE"] = path
+        old_queue = orbital.QUEUE
+        try:
+            for _ in range(2):  # repeated polls stay STALE
+                q = collector.queue_snapshot(now=old + 7200)
+                self.assertEqual(q["collected_at"], old)
+                self.assertEqual(q["jobs"][0]["heartbeat_age_s"], 900)
+                with tf.NamedTemporaryFile("w", suffix=".json",
+                                           delete=False) as qf:
+                    json.dump(q, qf); qpath = qf.name
+                orbital.QUEUE = qpath
+                try:
+                    proj = orbital.queue_projection(now=old + 7200)
+                finally:
+                    orbital.QUEUE = old_queue; os.unlink(qpath)
+                self.assertEqual(proj["state"], "STALE")
+                # (old+7200) - (old-900) = 8100, no double count
+                self.assertEqual(proj["jobs"][0]["heartbeat_age_s"], 8100)
+        finally:
+            del os.environ["ORBITAL_QUEUE_STATE"]; os.unlink(path)
+
+class QueueExternalStatus(unittest.TestCase):
+    def test_external_assignment_roundtrip_not_ignored(self):
+        import tempfile as tf
+        now = int(time.time())
+        with tf.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"collected_at": now, "jobs": [
+                {"id": "j1", "dedupe": "d", "owner_thread": "o",
+                 "priority": 1, "category": "worker", "title": "T",
+                 "status": "external", "external_lane": "dot",
+                 "created": 1, "attempts": 1,
+                 "owner_dispatcher": "disp",
+                 "lease_until": now + 900}]}, f)
+            path = f.name
+        os.environ["ORBITAL_QUEUE_STATE"] = path
+        try:
+            q = collector.queue_snapshot(now=now)
+        finally:
+            del os.environ["ORBITAL_QUEUE_STATE"]; os.unlink(path)
+        self.assertEqual(q["counts"]["external"], 1)
+        self.assertEqual(q["capacity"]["external_used"], 1)
+        self.assertEqual(q["capacity"]["native_used"], 0)
+        v = orbital.validate_queue(q, now=now)
+        self.assertIsNotNone(v)  # hook must not ignore whole snapshot
+        self.assertEqual(v["jobs"][0]["status"], "external")
+        self.assertEqual(v["counts"]["external"], 1)
+        # Renderer: external is active -- same sort rank + STALE
+        # warning as running, never buried below done jobs.
+        html = orbital.HTML
+        self.assertIn("external:'● External'", html)
+        self.assertIn("order={running:0,external:0,", html)
+        self.assertIn("(j.status==='running'||j.status==='external')", html)
+
 class QueueHttp(HttpAuthDecision):
     def test_queue_auth_and_hook_roundtrip(self):
         code, _ = self.req("GET", "/api/queue")
@@ -461,7 +528,11 @@ class MailboxHttp(HttpAuthDecision):
         code, body = self.req("POST", "/api/mailbox/compose",
                               {"recipient": "mui", "subject": "x", "body": "y"},
                               {"X-Orbital-Operator": "op-test"})
-        self.assertEqual(code, 403)  # separate send permission required, no fake send
+        self.assertEqual(code, 503)  # executor OFF: monitor-only, zero outbound
+        for path in ("/api/acp/action", "/api/acp/reconcile"):
+            code, _ = self.req("POST", path, {"operation_id": "x"},
+                               {"X-Orbital-Operator": "op-test"})
+            self.assertEqual(code, 503, path)
 
 class Dot76Regression(HttpAuthDecision):
     def test_compose_wired_send_permission_and_confirm(self):
@@ -481,6 +552,42 @@ class Dot76Regression(HttpAuthDecision):
             self.assertFalse(m["compose"]["backend_configured"])
         finally:
             del os.environ["ORBITAL_MAILBOX_COMPOSE_URL"]
+    def test_monitor_only_and_node_binding_fail_closed(self):
+        from hub import AdapterRejected
+        env = {"ORBITAL_MAILBOX_COMPOSE_URL": "http://127.0.0.1:9/x",
+               "ORBITAL_MAILBOX_SEND_TOKEN": "s", "ORBITAL_MAILBOX_TOKEN": "t",
+               "ORBITAL_ACP_BACKEND_URL": "http://127.0.0.1:9",
+               "ORBITAL_ACP_SEND_TOKEN": "s", "ORBITAL_ACP_TOKEN": "t"}
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            self.assertFalse(orbital.EXECUTOR_ON)
+            self.assertFalse(orbital._compose_configured())  # OFF wins
+            self.assertFalse(orbital._acp_configured())
+            orbital.EXECUTOR_ON = True
+            try:
+                self.assertTrue(orbital._compose_configured())
+                self.assertTrue(orbital._acp_configured())
+            finally:
+                orbital.EXECUTOR_ON = False
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.update({k: v})
+        # Node binding: unconfigured or wrong node rejected pre-effect.
+        os.environ.pop("ORBITAL_NODE_ID", None)
+        with self.assertRaises(AdapterRejected):
+            orbital.pi_adapter("send", "pi-laptop", "s1", "x", 1)
+        os.environ["ORBITAL_NODE_ID"] = "pi-laptop"
+        try:
+            with self.assertRaises(AdapterRejected):
+                orbital.pi_adapter("send", "other-node", "s1", "x", 1)
+        finally:
+            del os.environ["ORBITAL_NODE_ID"]
+        # Collector receipt: JSON whitespace success, junk/False failure.
+        self.assertTrue(collector._receipt_ok('{ "ok" : true }'))
+        self.assertFalse(collector._receipt_ok('{"ok": false}'))
+        self.assertFalse(collector._receipt_ok('ok true'))
+
     def test_old_mailbox_producer_ts_ages_stale_not_fresh(self):
         import tempfile as tf
         old = int(time.time()) - 7200
@@ -629,6 +736,39 @@ class HubReconcileRoute(unittest.TestCase):
                 {"op_id": "x", "resolution": "applied"}, op)[0], 503)
         finally:
             orbital.EXECUTOR_ON = True
+    def test_wrong_node_refusals_audited_no_lease(self):
+        op = {"X-Orbital-Operator": "op-test"}
+        os.environ["ORBITAL_NODE_ID"] = "pi-laptop"
+        try:
+            h = orbital.hub()
+            before = h.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+            for path, body in (
+                    ("/api/hub/lease", {"node_id": "other-node"}),
+                    ("/api/hub/heartbeat",
+                     {"node_id": "other-node", "lease_epoch": 1}),
+                    ("/api/hub/command",
+                     {"action": "send", "node_id": "other-node",
+                      "lease_epoch": 1, "session_id": "s1", "text": "x"}),
+                    ("/api/hub/command",
+                     {"action": "lease", "node_id": "other-node",
+                      "lease_epoch": 1, "session_id": "s1", "text": "x"})):
+                self.assertEqual(self.req("POST", path, body, op)[0], 403, path)
+            rows = h.db.execute(
+                "SELECT action,node_id,ok,detail FROM audit"
+                " ORDER BY rowid DESC LIMIT 4").fetchall()
+            self.assertEqual(
+                h.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0],
+                before + 4)
+            # Invalid command action "lease" audits as "command",
+            # never impersonating a lease-route entry.
+            self.assertEqual([r[0] for r in reversed(rows)],
+                             ["lease", "heartbeat", "send", "command"])
+            self.assertTrue(all(r[1] == "other-node" and r[2] == 0
+                                and "not bound" in r[3] for r in rows))
+            self.assertIsNone(h.db.execute(
+                "SELECT 1 FROM nodes WHERE node_id='other-node'").fetchone())
+        finally:
+            del os.environ["ORBITAL_NODE_ID"]
 
 def good_acp(**kw):
     now = int(time.time())
@@ -863,7 +1003,8 @@ class AcpReconcileHttp(unittest.TestCase):
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         self.tmp = tempfile.mkdtemp()
-        self.old = (orbital.ACP, orbital.ACP_ACTIONS)
+        self.old = (orbital.ACP, orbital.ACP_ACTIONS, orbital.EXECUTOR_ON)
+        orbital.EXECUTOR_ON = True  # ON-path intercept tests
         orbital.ACP = os.path.join(self.tmp, "acp.json")
         orbital.ACP_ACTIONS = os.path.join(self.tmp, "acp_actions.json")
         self.posts = []; self.applied = {}
@@ -899,7 +1040,7 @@ class AcpReconcileHttp(unittest.TestCase):
         self.port = self.srv.server_address[1]
     def tearDown(self):
         self.srv.shutdown(); self.backend.shutdown()
-        orbital.ACP, orbital.ACP_ACTIONS = self.old
+        orbital.ACP, orbital.ACP_ACTIONS, orbital.EXECUTOR_ON = self.old
         for k, v in self.env_old.items():
             if v is None: os.environ.pop(k, None)
             else: os.environ[k] = v

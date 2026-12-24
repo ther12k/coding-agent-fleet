@@ -2,11 +2,21 @@
 """ORBITAL feed collector (VM, scheduler fallback 15m).
 Kumpulkan PR terbuka nyata via gh, POST ke Oracle /hook (Bearer dari hook.env 600).
 Tidak realtime, tidak invent data: skor Dot/Gemini hanya dari scores.json lokal bila ada."""
-import json, os, subprocess, sys, time
+import fcntl, json, os, re, subprocess, sys, time
+from contextlib import contextmanager
 BASE = os.path.dirname(os.path.abspath(__file__))
 # Config via env only (no environment-specific defaults in repo):
 # ORBITAL_REPOS='[["Name","owner/repo"],...]'  ORBITAL_SSH_TARGET=user@host
 # ORBITAL_SSH_KEY / ORBITAL_SSH_KNOWN_HOSTS / ORBITAL_SSH_PROXY (optional)
+def _receipt_ok(stdout):
+    """Hook receipt is JSON; whitespace variants are still success.
+    Parse, never substring-match."""
+    try:
+        d = json.loads((stdout or "").strip())
+    except Exception:
+        return False
+    return isinstance(d, dict) and d.get("ok") is True
+
 def _repos():
     try:
         r = json.loads(os.environ.get("ORBITAL_REPOS", "[]"))
@@ -100,6 +110,11 @@ def queue_snapshot(now=None):
         jobs = raw["jobs"]
     except Exception:
         return None
+    # Producer timestamp drives freshness (old state ages to STALE);
+    # heartbeat age is sampled AT that timestamp and the projection
+    # adds elapsed since collected_at, so age = now-last_heartbeat
+    # exactly, never double-counted and never FRESH-forever.
+    producer_ts = _producer_ts(raw, path, now)
     if not isinstance(jobs, list) or any(not isinstance(j, dict) for j in jobs):
         return None
     counts, out = {}, []
@@ -107,10 +122,12 @@ def queue_snapshot(now=None):
     for j in jobs:
         st = j.get("status")
         counts[st] = counts.get(st, 0) + 1
-        if st in ("running", "suspect"):
-            if j.get("external_lane"): external += 1
-            else: native += 1
-    order = {"running": 0, "suspect": 1, "queued": 2, "done": 3, "failed": 4, "cancelled": 5}
+        if st == "external" or (st in ("running", "suspect")
+                                 and j.get("external_lane")):
+            external += 1
+        elif st in ("running", "suspect"):
+            native += 1
+    order = {"running": 0, "external": 0, "suspect": 1, "queued": 2, "done": 3, "failed": 4, "cancelled": 5}
     for j in sorted(jobs, key=lambda x: (order.get(x.get("status"), 9),
                                          x.get("priority") if type(x.get("priority")) is int else 9,
                                          -_int(x.get("created"))))[:50]:
@@ -122,9 +139,9 @@ def queue_snapshot(now=None):
              "created": _int(j.get("created")), "attempts": _int(j.get("attempts")),
              "dispatcher": j.get("owner_dispatcher") if isinstance(j.get("owner_dispatcher"), str) else None,
              "lease_until": _int(j.get("lease_until"))}
-        if j.get("status") == "running" and o["lease_until"]:
+        if j.get("status") in ("running", "external") and o["lease_until"]:
             # lease = last heartbeat + 1800s in queue.py
-            o["heartbeat_age_s"] = max(0, now - (o["lease_until"] - 1800))
+            o["heartbeat_age_s"] = max(0, producer_ts - (o["lease_until"] - 1800))
         if j.get("result"):
             o["result"] = str(j["result"])[:500]
         out.append(o)
@@ -138,8 +155,8 @@ def queue_snapshot(now=None):
     except Exception:
         load1, avail, tmp = 0, 0, 0
     level = 2 if (load1 > 20 or avail < 1 or tmp > 95) else 1 if (load1 > 12 or avail < 1.5 or tmp > 85) else 0
-    return {"collected_at": _producer_ts(raw, path, now),
-            "counts": {k: counts.get(k, 0) for k in ("queued", "running", "suspect", "done", "failed", "cancelled")},
+    return {"collected_at": producer_ts,
+            "counts": {k: counts.get(k, 0) for k in ("queued", "running", "external", "suspect", "done", "failed", "cancelled")},
             "capacity": {"native_used": native, "external_used": external, "slots_used": native,
                          "max_running": 6, "external_cap": 4, "worker_cap": 4,
                          "watcher_cap": 1, "reserve_cap": 1},
@@ -178,6 +195,68 @@ def mailbox_snapshot(now=None):
                     "done": bool(m.get("done"))})
     # Producer timestamp, not polling time: stale mailbox ages to STALE.
     return {"collected_at": _producer_ts(raw, path, now), "messages": out}
+
+_ACP_LOCK_WAIT = 5.0  # seconds to wait for a same-session read lock
+
+@contextmanager
+def _acp_read_lock(name):
+    """Serialize status reads of one session across collector processes.
+
+    Neither read-start nor completion stamps order samples taken inside
+    overlapping calls. Holding an flock for the whole call makes sample
+    order and completion-stamp order agree; contention past the wait
+    budget omits ACP instead of guessing an order.
+    """
+    path = os.path.join(BASE, f".acp-read-{name}.lock")
+    try:
+        handle = open(path, "a+")
+    except OSError:
+        yield False
+        return
+    deadline = time.monotonic() + _ACP_LOCK_WAIT
+    try:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.05)
+        yield True
+    finally:
+        handle.close()
+
+def acp_snapshot():
+    """Opt-in local VM status only; never invoke a mutation or send raw status."""
+    manager = os.environ.get("ORBITAL_ACP_SESSION", "")
+    names = os.environ.get("ORBITAL_ACP_MONITOR_SESSIONS", "").split()
+    if not manager or not 1 <= len(names) <= 10 or len(set(names)) != len(names):
+        return None
+    if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", n) or n in (".", "..") for n in names):
+        return None
+    from orbital import validate_acp
+    rows = []
+    observed = []
+    for name in names:
+        with _acp_read_lock(name) as locked:
+            if not locked:
+                return None
+            result = subprocess.run([sys.executable, os.path.abspath(os.path.expanduser(manager)),
+                                     "status", "--", name],
+                                    capture_output=True, text=True, timeout=3, check=True)
+            # Stamp completion while still holding the read lock: the
+            # next collector cannot sample this session until we
+            # release, so stamp order matches sample order.
+            observed.append(int(time.time()))
+        status = json.loads(result.stdout)
+        if not isinstance(status, dict) or status.get("name") != name:
+            return None
+        rows.append({"id": name, "label": name, "adapter": status.get("agent"),
+                     "observed_at": observed[-1], "vm_status": status})
+    return validate_acp({"schema_version": 1, "collected_at": min(observed), "sessions": rows})
+
 
 def main():
     scores = {}
@@ -224,6 +303,16 @@ def main():
     mb = _safe(mailbox_snapshot)
     if mb is not None:
         feed["mailbox"] = mb
+    acp = _safe(acp_snapshot)
+    payload = json.dumps(feed)
+    if acp is not None:
+        from orbital import MAX_POST_BYTES
+        # ACP is optional; don't let it turn a deliverable feed into a 413.
+        with_acp = json.dumps(dict(feed, acp=acp))
+        if len(with_acp.encode("utf-8")) <= MAX_POST_BYTES:
+            payload = with_acp
+        else:
+            print("ACP snapshot omitted: hook body limit", file=sys.stderr)
     token = ""
     for line in open(os.path.join(BASE, "hook.env")):
         if line.startswith("ORBITAL_HOOK_TOKEN="):
@@ -246,9 +335,9 @@ def main():
     if os.environ.get("ORBITAL_SSH_PROXY"):
         cmd += ["-o", "ProxyCommand=" + os.environ["ORBITAL_SSH_PROXY"]]
     cmd += [target, ssh_cmd]
-    r = subprocess.run(cmd, input=json.dumps(feed), capture_output=True, text=True, timeout=90)
+    r = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=90)
     print(f"prs={total} projects={len(projects)} gates={len(gates)} hook={r.stdout.strip()} rc={r.returncode}")
-    return 0 if r.returncode == 0 and '"ok":true' in r.stdout else 1
+    return 0 if r.returncode == 0 and _receipt_ok(r.stdout) else 1
 
 if __name__ == "__main__":
     sys.exit(main())

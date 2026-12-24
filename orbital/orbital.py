@@ -24,6 +24,7 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 STATUSES = {"running", "passed", "pending", "failed", "stale", "offline"}
 ACTIONS = {"PUSH", "MERGE-GATE", "MERGE", "DEPLOY"}
 FEED_MAX_AGE = 1800  # 30m freshness for decisions/fresh label
+MAX_POST_BYTES = 65536
 
 def _env(name):
     if os.environ.get(name):
@@ -52,6 +53,11 @@ def pi_adapter(action, node, sid, text, epoch, op_id=None, base=None):
     adapter-owned disposition sentinel, never from child exit codes:
     a manager exiting 2/9 after submission is outcome-unknown."""
     from hub import AdapterUnknown, AdapterRejected, parse_disposition
+    # Node binding: this adapter serves exactly the configured node.
+    # An arbitrary leased node name must never route to the same Pi
+    # target; unconfigured binding fails closed pre-effect.
+    if not _env("ORBITAL_NODE_ID") or node != _env("ORBITAL_NODE_ID"):
+        raise AdapterRejected("node not bound to configured adapter target")
     tmpl = _env("ORBITAL_PI_ADAPTER_CMD")
     if not tmpl:
         # Known no-effect: nothing was submitted anywhere.
@@ -241,7 +247,7 @@ def feed():
     d["state"] = feed_state(d)
     return d
 
-QSTATUSES = {"queued", "running", "suspect", "done", "failed", "cancelled"}
+QSTATUSES = {"queued", "running", "external", "suspect", "done", "failed", "cancelled"}
 QCATEGORIES = {"worker", "watcher", "reserve"}
 def _qi(v, lo=0, hi=10**12):
     return type(v) is int and lo <= v <= hi
@@ -328,7 +334,7 @@ def _compose_configured():
     """Compose is only advertised when the full send path exists: backend
     URL + separate send permission token + backend credential. Otherwise
     the panel is honestly read-only instead of writable-but-always-403."""
-    return bool(_env("ORBITAL_MAILBOX_COMPOSE_URL")
+    return bool(EXECUTOR_ON and _env("ORBITAL_MAILBOX_COMPOSE_URL")
                 and _env("ORBITAL_MAILBOX_SEND_TOKEN")
                 and _env("ORBITAL_MAILBOX_TOKEN"))
 def _mmsg(d):
@@ -388,6 +394,83 @@ def mailbox_projection(now=None):
 
 ACP_STATES = {"running", "idle", "waiting", "done", "failed", "closed", "offline"}
 ACP_CAPS = ("steer", "interrupt", "cancel", "permission")
+ACP_STATUS_VERSION = 1
+ACP_LIFECYCLE_STATES = {
+    "starting": "waiting", "ready": "idle", "idle": "idle", "busy": "running",
+    "error": "failed", "closing": "waiting", "closed": "closed", "stale": "offline",
+}
+ACP_ERROR_CLASSES = {
+    "none", "rate_limit_429", "upstream_503", "timeout", "adapter_error",
+    "context_blocked", "lane_blocked",
+}
+ACP_VERIFIED_LANES = {
+    "sol": ("ccs/gpt-6.2-sol", "high"), "astra": ("ccs/gpt-6.3-astra", "max"),
+}
+ACP_CLOCK_FIELDS = ("last_activity_at", "silence_seconds", "turn_started_at", "turn_elapsed_seconds")
+
+
+def _acp_vm_status(d, *, session_id, adapter):
+    """Allow-list the VM status, not raw daemon state, errors or credentials."""
+    if (not isinstance(d, dict) or type(d.get("schema_version")) is not int
+            or d["schema_version"] != ACP_STATUS_VERSION):
+        return None
+    # Sanitized snapshots omit these fields; raw declarations, if present,
+    # must identify the same session and adapter as the enclosing row.
+    if ("name" in d and d["name"] != session_id) or ("agent" in d and d["agent"] != adapter):
+        return None
+    phase, error = d.get("lifecycle"), d.get("error_class")
+    if not isinstance(phase, str) or phase not in ACP_LIFECYCLE_STATES:
+        return None
+    if not isinstance(error, str) or error not in ACP_ERROR_CLASSES:
+        return None
+    for key in ACP_CLOCK_FIELDS:
+        if key not in d:
+            return None
+        value = d[key]
+        if value is not None and (type(value) not in (int, float) or not 0 <= value <= 10**12):
+            return None
+    started, elapsed, silence = (d[k] for k in ("turn_started_at", "turn_elapsed_seconds", "silence_seconds"))
+    if (started is None) != (elapsed is None) or (phase != "busy" and elapsed is not None):
+        return None
+    if phase == "busy" and silence is not None and (elapsed is None or silence > elapsed):
+        return None
+    # Durations come from the daemon's monotonic clock at observation time.
+    # Never extrapolate from wall timestamps or age a snapshot into a hang.
+    severity = "ok"
+    if phase == "busy" and silence is not None:
+        severity = "hang" if silence >= 600 else "warn" if silence >= 120 else "ok"
+    if d.get("silence_state") != severity:
+        return None
+    # Checkpoint fallback can have lifecycle busy with timing unknown.
+    live = d.get("controllable") is True and phase in ("ready", "idle", "busy")
+    if not live:
+        # Preserve lifecycle and error, but do not portray checkpoint timing
+        # or lane verification as a fresh observation from the daemon socket.
+        severity = "ok"
+    lane = d.get("lane")
+    clean_lane = None
+    if isinstance(lane, dict) and isinstance(lane.get("role"), str):
+        role = lane["role"]
+        if role in ACP_VERIFIED_LANES:
+            model, thought = ACP_VERIFIED_LANES[role]
+            verified = (live and adapter == "pi" and ("role" not in d or d["role"] == role)
+                        and lane.get("verified") is True
+                        and (lane.get("model"), lane.get("thought")) == (model, thought))
+            clean_lane = {"role": role, "verified": verified,
+                          "model": model if verified else None, "thought": thought if verified else None}
+    # Keep last measured occupancy (never billing or live dispatch evidence).
+    usage = d.get("last_usage")
+    sample = usage.get("after") if isinstance(usage, dict) and usage.get("fresh_this_turn") is True else None
+    clean_usage = None
+    if isinstance(sample, dict):
+        used, size = sample.get("used"), sample.get("size")
+        ts = sample.get("observed_ts")
+        if (_qi(used) and _qi(size, lo=1) and type(ts) in (int, float) and 0 < ts <= 10**12):
+            clean_usage = {"fresh_this_turn": True, "after": {"used": used, "size": size, "observed_ts": ts}}
+    return {"schema_version": ACP_STATUS_VERSION, "lifecycle": phase, "error_class": error,
+            **{k: d[k] if live else None for k in ACP_CLOCK_FIELDS}, "silence_state": severity,
+            "controllable": live, "lane": clean_lane, "last_usage": clean_usage}
+
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 def _safe_backend_url(url):
     if url.startswith("https://") or re.match(r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$)", url):
@@ -399,7 +482,7 @@ def _acp_configured():
     """Intercept controls only advertised when the full path exists:
     safe backend URL + separate send-permission token + backend credential.
     Otherwise UI is honestly read-only (no fake live claim)."""
-    return bool(_acp_backend_url() and _env("ORBITAL_ACP_SEND_TOKEN")
+    return bool(EXECUTOR_ON and _acp_backend_url() and _env("ORBITAL_ACP_SEND_TOKEN")
                 and _env("ORBITAL_ACP_TOKEN"))
 def _acp_perm(d):
     if not isinstance(d, dict): return None
@@ -410,12 +493,24 @@ def _acp_perm(d):
     if not _qi(d.get("expires_at")): return None
     return {"request_id": d["request_id"], "tool": d["tool"], "summary": d["summary"],
             "action_hash": d["action_hash"], "expires_at": d["expires_at"]}
-def _acp_session(d):
-    if not isinstance(d, dict): return None
+def _acp_session(d, versioned=False):
+    # A version marker belongs on the envelope or in vm_status, never
+    # on the session row (where ignoring it could grant legacy controls).
+    if not isinstance(d, dict) or "schema_version" in d: return None
     if not _s(d.get("id"), 128) or not d["id"]: return None
     if not _s(d.get("label"), 160) or not d["label"]: return None
     if not _s(d.get("adapter"), 80): return None
-    if d.get("state") not in ACP_STATES: return None
+    if versioned:
+        status = _acp_vm_status(d.get("vm_status"), session_id=d["id"], adapter=d["adapter"])
+        if status is None: return None
+        # v1 is a monitoring contract, not a control handshake. No v1
+        # record may inherit actionable legacy flags, transcript or tokens.
+        return {"id": d["id"], "label": d["label"], "adapter": d["adapter"],
+                "observed_at": d.get("observed_at"),
+                "state": ACP_LIFECYCLE_STATES[status["lifecycle"]], "vm_status": status,
+                "capabilities": dict.fromkeys(ACP_CAPS, False), "transcript": [], "pending_permissions": []}
+    if "vm_status" in d or not isinstance(d.get("state"), str) or d["state"] not in ACP_STATES:
+        return None
     caps = d.get("capabilities", {})
     if not isinstance(caps, dict): return None
     ccaps = {}
@@ -431,29 +526,186 @@ def _acp_session(d):
     if any(x is None for x in cperms): return None
     if len({p["request_id"] for p in cperms}) != len(cperms): return None
     return {"id": d["id"], "label": d["label"], "adapter": d["adapter"],
+            "observed_at": d.get("observed_at"),
             "state": d["state"], "capabilities": ccaps, "transcript": tr,
             "pending_permissions": cperms}  # whitelist: env/token/cwd never projected
 def validate_acp(d, now=None):
     """Strict ACP session snapshot from collector hook; cleaned or None."""
     now = int(now or time.time())
     if not isinstance(d, dict): return None
+    versioned = "schema_version" in d
+    if versioned and (type(d["schema_version"]) is not int or d["schema_version"] != ACP_STATUS_VERSION):
+        return None
     ca = d.get("collected_at")
     if not _qi(ca) or ca > now + 300 or ca < now - 7 * 86400: return None
     sessions = d.get("sessions")
     if not isinstance(sessions, list) or len(sessions) > 50: return None
-    cs = [_acp_session(x) for x in sessions]
+    cs = [_acp_session(x, versioned=versioned) for x in sessions]
     if any(x is None for x in cs): return None
     if len({s["id"] for s in cs}) != len(cs): return None
+    for row in cs:
+        # Per-session observation time is the ordering identity; rows
+        # without one (legacy/direct) order at the envelope time.
+        obs = row["observed_at"]
+        if obs is None:
+            row["observed_at"] = ca
+        elif not _qi(obs) or obs > now + 300 or obs < now - 7 * 86400 or obs < ca:
+            return None
+    if cs:
+        ca = min(row["observed_at"] for row in cs)
     return {"source": "REAL-ACP", "collected_at": ca, "as_of": ca, "sessions": cs,
+            **({"schema_version": ACP_STATUS_VERSION} if versioned else {}),
             "backend_configured": _acp_configured(),
             "steer_semantics": "queued-next-turn"}
+
+
+def _acp_trim_tombstones(tomb, priority=()):
+    """Cap tombstones at newest 1000; priority IDs win timestamp ties
+    so a replacement never evicts the IDs it just removed."""
+    if len(tomb) <= 1000:
+        return tomb
+    prio = set(priority)
+    ranked = sorted(tomb.items(),
+                    key=lambda item: (item[1], item[0] in prio), reverse=True)
+    return dict(ranked[:1000])
+
+def _acp_merge(incoming):
+    """Merge per session by observed_at while the hook holds LOCK.
+
+    Returns the snapshot to persist, or None if no incoming row is
+    provably newer. A delayed batch whose rows cross a newer batch
+    updates only rows it actually observed later; it can never revert
+    a session to an older observation. Equal-time rows keep the stored
+    row, except a versioned row upgrading a legacy row; a stale
+    versioned row matching a legacy row is skipped, never emitted
+    alongside it under a v1 envelope. Versioned sessions absent from
+    a batch are retained only within the freshness window and the
+    50-row cap. Rows that leave the snapshot (pruned, evicted, legacy
+    dropped) leave an observed_at tombstone (newest 1000 kept) so a
+    delayed replay cannot restore them as new. Legacy input replaces
+    whole only when newer than every stored row and tombstone.
+    Legacy whole replacement raises every known ID's mark to its
+    envelope boundary; ordinary v1 departure tombstones at the
+    session's own last observation. Never-seen IDs order purely
+    per session.
+    """
+    try:
+        with open(ACP) as f:
+            current = json.load(f)
+    except (FileNotFoundError, ValueError, RecursionError):
+        # No usable snapshot to protect; still record a legacy
+        # replacement boundary so later legacy writes order after it.
+        if "schema_version" not in incoming:
+            return dict(incoming, _legacy_boundary=incoming["collected_at"],
+                        _observed_tombstones={})
+        return incoming
+    except OSError:
+        return None  # can't establish order if the file can't be read
+    if not isinstance(current, dict) or not _qi(current.get("collected_at")) \
+            or not isinstance(current.get("sessions"), list):
+        if "schema_version" not in incoming:
+            return dict(incoming, _legacy_boundary=incoming["collected_at"],
+                        _observed_tombstones={})
+        return incoming
+    stored = {}
+    for row in current["sessions"]:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            obs = row.get("observed_at")
+            stored[row["id"]] = (row, obs if _qi(obs) else current["collected_at"])
+    raw_tomb = current.get("_observed_tombstones")
+    tomb = {k: v for k, v in raw_tomb.items()
+            if isinstance(k, str) and _qi(v)} if isinstance(raw_tomb, dict) else {}
+    boundary = current.get("_legacy_boundary")
+    if not _qi(boundary):
+        # Upgrade path: a legacy snapshot persisted before the boundary
+        # field existed carries its envelope as the boundary.
+        boundary = current["collected_at"] \
+            if "schema_version" not in current else -1
+    if "schema_version" not in incoming:
+        # Guard legacy writes by the last accepted legacy replacement
+        # boundary too: a never-seen v1 row admitted below it must not
+        # reopen the door to a legacy payload from before it.
+        newest = max([current["collected_at"], boundary]
+                     + [obs for _, obs in stored.values()] + list(tomb.values()))
+        if incoming["collected_at"] <= newest:
+            return None
+        # Preserve ordering high-water marks across the replacement:
+        # omitted stored rows tombstone at their observation, existing
+        # tombstones survive, so a delayed replay older than either
+        # cannot reappear as new after the schema flips back.
+        incoming_ids = {row["id"] for row in incoming["sessions"]}
+        # Whole-snapshot boundary for every known ID: omitted rows and
+        # existing tombstones alike rise to the replacing envelope, so
+        # a second empty replacement still rejects delayed rows from
+        # before it. Never-seen IDs are unaffected.
+        for row_id in list(tomb):
+            if row_id not in incoming_ids:
+                tomb[row_id] = max(tomb[row_id], incoming["collected_at"])
+        for row_id, (_, obs) in stored.items():
+            if row_id not in incoming_ids:
+                tomb[row_id] = max(tomb.get(row_id, -1), obs,
+                                   incoming["collected_at"])
+        departed = [row_id for row_id in stored if row_id not in incoming_ids]
+        for row_id in incoming_ids:
+            tomb.pop(row_id, None)
+        tomb = _acp_trim_tombstones(tomb, priority=departed)
+        return dict(incoming, _observed_tombstones=tomb,
+                    _legacy_boundary=incoming["collected_at"])
+    merged, accepted = [], False
+    for row in incoming["sessions"]:
+        prior = stored.pop(row["id"], None)
+        if prior is None:
+            if row["observed_at"] > tomb.get(row["id"], -1):
+                merged.append(row); accepted = True
+            continue
+        old_row, old_obs = prior
+        upgrade = "vm_status" not in old_row  # legacy row -> versioned row
+        if row["observed_at"] > old_obs or (row["observed_at"] == old_obs and upgrade):
+            merged.append(row); accepted = True
+        elif not upgrade:
+            merged.append(old_row if _qi(old_row.get("observed_at"))
+                          else dict(old_row, observed_at=old_obs))
+        # Stale versioned row matching a legacy row: skip both rather
+        # than persist a legacy row under a v1 envelope; the legacy
+        # observation survives as a tombstone below.
+        else:
+            stored[row["id"]] = prior
+    if not accepted:
+        return None
+    horizon = max(r["observed_at"] for r in incoming["sessions"]) - FEED_MAX_AGE
+    retained = [(row, obs) for row, obs in stored.values()
+                if isinstance(row.get("vm_status"), dict) and obs >= horizon]
+    retained.sort(key=lambda item: item[1], reverse=True)
+    kept = retained[:max(0, 50 - len(merged))]
+    for old_row, old_obs in kept:
+        merged.append(old_row if _qi(old_row.get("observed_at"))
+                      else dict(old_row, observed_at=old_obs))
+    merged_ids = {r["id"] for r in merged}
+    for row_id, (old_row, old_obs) in stored.items():
+        if row_id not in merged_ids:
+            # Ordinary v1 departure (prune/evict/drop) tombstones at
+            # the session's own last observation, so a recovery sample
+            # newer than that still lands; only an authoritative
+            # legacy whole replacement raises marks to its boundary.
+            tomb[row_id] = max(tomb.get(row_id, -1), old_obs)
+    departed = [row_id for row_id in stored if row_id not in merged_ids]
+    for row_id in merged_ids:
+        tomb.pop(row_id, None)
+    tomb = _acp_trim_tombstones(tomb, priority=departed)
+    out = dict(incoming, sessions=merged, _observed_tombstones=tomb,
+               _legacy_boundary=boundary)
+    if merged:
+        out["collected_at"] = out["as_of"] = min(r["observed_at"] for r in merged)
+    return out
+
 def acp_projection(now=None):
     now = int(now or time.time())
     empty = {"sessions": [], "backend_configured": _acp_configured(),
              "steer_semantics": "queued-next-turn",
              "operations": acp_operations()}
     try:
-        raw = json.load(open(ACP))
+        with open(ACP) as f:
+            raw = json.load(f)
     except FileNotFoundError:
         return {"source": "MISSING", "state": "OFFLINE", "as_of": None, **empty}
     except Exception:
@@ -991,17 +1243,17 @@ $('approvalBody').innerHTML=ap?[['Repo',ap.repo],['PR',ap.pr?'#'+ap.pr:'-'],['Br
 +(jump>=0?`<div class="actions"><button id="jumpApproval">Buka thread approval ini</button></div>`:'')
 :'<div class="empty"><b>Tidak ada approval menunggu</b>Approval nyata tampil terikat repo, branch, full SHA, dan diff.</div>';
 const jb=$('jumpApproval');if(jb)jb.onclick=()=>{selected=jump;renderProjects();renderThread();renderGates();renderApproval()}}
-const qIcon={running:'● Running',queued:'◷ Queued',suspect:'◴ Suspect',done:'✓ Done',failed:'× Failed',cancelled:'○ Cancelled'};
-function jobStale(j){const hb=j.heartbeat_age_s??j.heartbeatAgeS;return j.status==='running'&&typeof hb==='number'&&hb>600}
+const qIcon={running:'● Running',external:'● External',queued:'◷ Queued',suspect:'◴ Suspect',done:'✓ Done',failed:'× Failed',cancelled:'○ Cancelled'};
+function jobStale(j){const hb=j.heartbeat_age_s??j.heartbeatAgeS;return (j.status==='running'||j.status==='external')&&typeof hb==='number'&&hb>600}
 function renderQueue(q){const jobs=Array.isArray(q.jobs)?q.jobs:[],c=q.counts||{};
 $('queueState').textContent=(q.state||'FRESH')+(q.as_of?' · '+new Date(q.as_of*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
 const cap=q.capacity||{},pr=q.pressure||{};
-$('queueCounts').innerHTML=[['Running',c.running],['Queued',c.queued],['Suspect',c.suspect],['Done',c.done],
+$('queueCounts').innerHTML=[['Running',c.running],['External jobs',c.external],['Queued',c.queued],['Suspect',c.suspect],['Done',c.done],
 ['Native',(cap.native_used??q.native_used??'-')+'/'+(cap.max_running??q.max_running??6)],
 ['External',(cap.external_used??q.external_used??'-')+'/'+(cap.external_cap??q.external_cap??4)],
 ['Pressure','L'+(pr.level??q.pressure_level??'-')]]
 .map(([k,v])=>`<span class="badge">${esc(k)} <b>${esc(v??'-')}</b></span>`).join('');
-const order={running:0,suspect:1,queued:2,done:3,failed:4,cancelled:5};
+const order={running:0,external:0,suspect:1,queued:2,done:3,failed:4,cancelled:5};
 const sorted=[...jobs].sort((a,b)=>(order[a.status]??9)-(order[b.status]??9)||(a.priority??9)-(b.priority??9));
 $('queueJobs').innerHTML=sorted.length?sorted.map(j=>{const stale=jobStale(j),hb=j.heartbeat_age_s;
 return `<div class="job ${stale?'stalejob':''}"><div class="row"><span class="prio p${esc(j.priority??'')}">P${esc(j.priority??'-')}</span><b title="${esc(j.title||'')}">${esc(j.title||j.id||'job')}</b><span class="st ${stale?'stale':esc(j.status)}">${stale?'◴ STALE':esc(qIcon[j.status]||j.status||'')}</span></div>
@@ -1271,7 +1523,7 @@ class H(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", ""))
         except Exception:
             return self.sendb(411, '{"error":"content-length required"}')
-        if n < 0 or n > 65536:
+        if n < 0 or n > MAX_POST_BYTES:
             return self.sendb(413, '{"error":"too large"}')
         try:
             raw = self.rfile.read(n)
@@ -1309,9 +1561,11 @@ class H(BaseHTTPRequestHandler):
                 if mb is not None:
                     atomic_write(MAILBOX, mb)
                 if acp is not None:
-                    atomic_write(ACP, acp)
-            # Ignored (invalid) projections are reported, never silent:
-            # the caller learns its snapshot was not applied.
+                    acp = _acp_merge(acp)
+                    if acp is not None:
+                        atomic_write(ACP, acp)
+            # Report ignored projections so the caller knows they weren't
+            # applied (invalid, or ACP could not replace a newer copy).
             ignored = [n for n, present, val in
                        (("queue", "queue" in payload, q),
                         ("mailbox", "mailbox" in payload, mb),
@@ -1319,7 +1573,7 @@ class H(BaseHTTPRequestHandler):
                        if present and val is None]
             if ignored:
                 EVENTS.append({"ts": int(time.time()),
-                               "event": "projection ignored (invalid): " + ",".join(ignored)})
+                               "event": "projection ignored: " + ",".join(ignored)})
             EVENTS.append({"ts": int(time.time()), "event": "feed updated"})
             return self.sendb(200, json.dumps(
                 {"ok": True, "feed": True,
@@ -1332,6 +1586,29 @@ class H(BaseHTTPRequestHandler):
             from hub import HubError
             try:
                 d = json.loads(raw)
+                if self.path in ("/api/hub/lease", "/api/hub/heartbeat",
+                                 "/api/hub/command") and (
+                        not _env("ORBITAL_NODE_ID")
+                        or not isinstance(d, dict)
+                        or d.get("node_id") != _env("ORBITAL_NODE_ID")):
+                    # Audit the refusal (contract: every reject audited);
+                    # no lease created, adapter never invoked.
+                    try:
+                        hub().record_rejection(
+                            OPERATOR_ID,
+                            {"lease": "lease", "heartbeat": "heartbeat"}.get(
+                                self.path.rsplit("/", 1)[1],
+                                d.get("action") if isinstance(d, dict)
+                                and d.get("action") in (
+                                    "start", "send", "status", "stop",
+                                    "resume") else "command"),
+                            d.get("node_id") if isinstance(d, dict) else None,
+                            d.get("session_id") if isinstance(d, dict) else None,
+                            d.get("lease_epoch") if isinstance(d, dict) else None,
+                            "node not bound to configured adapter target")
+                    except Exception:
+                        return self.sendb(500, '{"error":"audit failed"}')
+                    return self.sendb(403, '{"error":"node not bound to configured adapter target"}')
                 h = hub()
                 if self.path == "/api/hub/lease":
                     out = h.lease(d.get("node_id"), d.get("holder") or OPERATOR_ID)
@@ -1362,6 +1639,8 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self.sendb(400, '{"error":"bad hub request"}')
         if self.path == "/api/mailbox/compose":
+            if not EXECUTOR_ON:
+                return self.sendb(503, '{"error":"executor OFF: monitor-only"}')
             # Proxy to the SAME mailbox backend (owns auth/audit/kill-switch);
             # ORBITAL never stores mailbox credentials or duplicates audit.
             url = _env("ORBITAL_MAILBOX_COMPOSE_URL")
@@ -1392,6 +1671,8 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self.sendb(502, '{"error":"mailbox backend unreachable"}')
         if self.path == "/api/acp/reconcile":
+            if not EXECUTOR_ON:
+                return self.sendb(503, '{"error":"executor OFF: monitor-only"}')
             # Status-only control for a durable pending/unknown entry:
             # operator + separate ACP send permission, body is ONLY
             # operation_id, identity comes from the stored record and
@@ -1426,6 +1707,8 @@ class H(BaseHTTPRequestHandler):
                 code, body = acp_status_only(d.get("operation_id"), _status)
                 return self.sendb(code, json.dumps(body))
         if self.path == "/api/acp/action":
+            if not EXECUTOR_ON:
+                return self.sendb(503, '{"error":"executor OFF: monitor-only"}')
             # Intercept proxy to the ACP backend (owns session control).
             # Separate send permission; approval bound to the server-held
             # pending permission (hash+expiry). One durable operation
