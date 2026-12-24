@@ -1332,7 +1332,7 @@ assert.deepEqual(actions,['approve','deny'].map(action=>({action,request_id,acti
         node = shutil.which("node")
         if not node: self.skipTest("node unavailable")
         html = orbital.HTML
-        fn = html[html.index("let acpFeedback"):
+        fn = html[html.index("let acpDraftView"):
                   html.index("\n$('acpSendToken').value=sessionStorage")]
         script = """
 const store={};global.sessionStorage={getItem:k=>store[k]||null,
@@ -1401,7 +1401,7 @@ loadAcp=()=>loads++;
         node = shutil.which("node")
         if not node: self.skipTest("node unavailable")
         html = orbital.HTML
-        fn = html[html.index("let acpFeedback"):
+        fn = html[html.index("let acpDraftView"):
                   html.index("\n$('floatMailbox').onclick")]
         script = """
 const assert=require('node:assert/strict');
@@ -1545,7 +1545,7 @@ const authFetch=async(url,opt)=>{
  projection={state:'FRESH',backend_configured:false,sessions};await loadAcp();
  assert.equal($('acpNote').textContent,rejected);
  assert.match($('acpHealth').textContent,/read-only/);assert.equal($('acpSteer').disabled,true);
- acpSel='s2';renderAcp();assert.equal($('acpNote').textContent,'');
+ acpSel='s2';renderAcp();assert.equal($('acpNote').textContent,rejected);
  acpSel='s1';renderAcp();assert.equal($('acpNote').textContent,rejected);
  projection={state:'FRESH',backend_configured:true,sessions};await loadAcp();
  mode='delay';const old=acpAction({action:'steer',text:'older'});
@@ -1553,7 +1553,9 @@ const authFetch=async(url,opt)=>{
  const newest=$('acpNote').textContent;
  assert.match(newest,/session s2 · op op-newer.*rejected/);
  $('acpText').value='new draft';delayed();await old;
- assert.equal($('acpNote').textContent,newest);
+ // Overlapping terminal receipts are both retained, keyed per operation.
+ assert.match($('acpNote').textContent,/session s2 · op op-newer.*rejected/);
+ assert.match($('acpNote').textContent,/Terkonfirmasi|Terkirim ke backend/);
  assert.equal($('acpText').value,'new draft');
  assert.equal(posts,3);
 })().catch(e=>{console.error(e);process.exitCode=1});

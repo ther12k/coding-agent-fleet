@@ -1340,15 +1340,23 @@ acpAction({action:b.dataset.dec,request_id:p.request_id,action_hash:p.action_has
 document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>{
 const op=ops.find(o=>o.operation_id===b.dataset.reconcile);
 if(op)acpReconcile(op.operation_id,op.session_id)})}
-let acpFeedback=null,acpDraftView=null;
+let acpDraftView=null;const acpFeedbacks=new Map();
 const acpInFlight=new Set(),acpDrafts=new Map();
 function acpRenderDraft(session_id){if(session_id===acpDraftView)return;
 acpDraftView=session_id;$('acpText').value=acpDrafts.get(session_id)?.text??''}
-function acpRenderFeedback(){const f=acpFeedback;
-// The status-only operation list spans sessions, so its labeled receipts do too.
-$('acpNote').textContent=f&&(f.operation_id||f.view===acpSel)?f.message:''}
-function acpBeginFeedback(operation_id=null){acpFeedback={view:acpSel,operation_id,message:''};acpRenderFeedback();return acpFeedback}
-function acpSetFeedback(f,message){if(f!==acpFeedback)return;f.message=message;acpRenderFeedback()}
+function acpRenderFeedback(){
+// Receipts are keyed per operation: overlapping status checks across
+// sessions must not discard each other's terminal outcome. The
+// status-only operation list spans sessions, so its receipts do too;
+// view-only notes stay with their session.
+$('acpNote').textContent=[...acpFeedbacks.values()]
+.filter(f=>f.message&&(f.operation_id||f.view===acpSel))
+.map(f=>f.message).join('\n')}
+function acpBeginFeedback(operation_id=null){const key=operation_id||('view:'+acpSel);
+const f={view:acpSel,operation_id,message:''};acpFeedbacks.delete(key);acpFeedbacks.set(key,f);
+while(acpFeedbacks.size>8)acpFeedbacks.delete(acpFeedbacks.keys().next().value);
+acpRenderFeedback();return f}
+function acpSetFeedback(f,message){f.message=message;acpRenderFeedback()}
 function acpClearPending(operation_id,confirmed=false){let pend={};try{pend=JSON.parse(sessionStorage.getItem('orbitalAcpPending')||'{}')}catch(e){pend={}}
 // Each edit replaces its session's draft and drops the submitted operation binding.
 for(const [session_id,draft] of acpDrafts)if(draft.operation_id===operation_id){
@@ -1394,7 +1402,7 @@ if(acpInFlight.has(body.operation_id))return;
 sessionStorage.setItem('orbitalAcpPending',JSON.stringify(pend));
 if(!confirm('Aksi '+body.action+' ke session '+s.label+'?'+(body.action==='steer'?'\nSteer antre turn berikutnya.':'')))return;
 if(body.action==='steer')acpDrafts.set(s.id,{text:body.text,operation_id:body.operation_id});
-const feedback=acpBeginFeedback();
+const feedback=acpBeginFeedback(body.operation_id);
 acpInFlight.add(body.operation_id);
 const show=message=>acpSetFeedback(feedback,body.request_id?body.request_id+' · '+message:message);
 try{const r=await authFetch('/api/acp/action',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Acp-Send':tok},body:JSON.stringify(body)});
