@@ -76,8 +76,10 @@ observations without blocking the core feed; per-session `observed_at` ordering:
 observed later and cannot revert a session to an older observation. An
 equal-time snapshot cannot
 prove it is newer and does not replace the stored one, except a v1 upgrade
-over legacy data. Valid, newer unversioned snapshots retain their legacy
-behavior. All v1 rows have disabled action capabilities and no transcript
+over legacy data. Sessions absent from a v1 batch are retained only within
+the 30-minute freshness window and the 50-row cap; legacy rows are never
+retained under a v1 envelope. An unversioned snapshot replaces the whole
+snapshot only when newer than every stored row. All v1 rows have disabled action capabilities and no transcript
 or pending permissions; no daemon IDs or decision tokens are forwarded.
 A future control slice must negotiate adapter capabilities, keep queued send
 and per-turn wait separate, and bind cancel to the active

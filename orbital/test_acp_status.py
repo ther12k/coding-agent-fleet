@@ -265,6 +265,61 @@ class AcpStatusHttp(unittest.TestCase):
             rows = {row["id"]: row for row in view["sessions"]}
             self.assertEqual(rows["astra-test"]["vm_status"]["lifecycle"], "busy")
 
+    def test_partial_legacy_upgrade_and_delayed_legacy_cannot_revert(self):
+        base = int(time.time()) - 120
+        legacy = good_acp(collected_at=base)
+        with hook_server() as req:
+            code, receipt = req("/hook", good_feed(acp=legacy), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            # v1 batch with only a different session: legacy row must not
+            # be retained under the v1 envelope (would read INVALID).
+            v1 = {"schema_version": 1, "collected_at": base + 30, "sessions": [
+                {"id": "astra-test", "label": "astra-test", "adapter": "pi",
+                 "observed_at": base + 30, "vm_status": vm_status(name="astra-test")}]}
+            code, receipt = req("/hook", good_feed(acp=v1), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual([row["id"] for row in view["sessions"]], ["astra-test"])
+            self.assertNotEqual(view["state"], "INVALID")
+            # Delayed legacy newer than the envelope minimum but older
+            # than the stored astra row cannot revert it or restore caps.
+            delayed = good_acp(collected_at=base + 20)
+            delayed["sessions"][0].update(id="astra-test", label="astra-test",
+                                          adapter="pi", state="idle")
+            code, receipt = req("/hook", good_feed(acp=delayed), **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+            view = req("/api/acp", **self.op)[1]
+            row = view["sessions"][0]
+            self.assertEqual(row["vm_status"]["lifecycle"], "busy")
+            self.assertFalse(row["capabilities"]["cancel"])
+
+    def test_retired_sessions_pruned_by_window_and_cap(self):
+        base = int(time.time()) - 7200
+        def batch(ids, obs):
+            return {"schema_version": 1, "collected_at": obs, "sessions": [
+                {"id": name, "label": name, "adapter": "pi", "observed_at": obs,
+                 "vm_status": vm_status(name=name)} for name in ids]}
+        with hook_server() as req:
+            # 51 distinct IDs across batches: merged snapshot stays
+            # within the 50-row schema and readable.
+            for start in range(0, 51, 10):
+                ids = [f"s{i}" for i in range(start, min(start + 10, 51))]
+                code, receipt = req("/hook", good_feed(
+                    acp=batch(ids, base + start)), **self.hook)
+                self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertNotEqual(view["state"], "INVALID")
+            self.assertLessEqual(len(view["sessions"]), 50)
+            # A fresh batch far beyond the freshness window prunes every
+            # retired row instead of pinning collected_at to them.
+            fresh = int(time.time())
+            code, receipt = req("/hook", good_feed(
+                acp=batch(["sol-test"], fresh)), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertEqual([row["id"] for row in view["sessions"]], ["sol-test"])
+            self.assertEqual(view["as_of"], fresh)
+
     def test_direct_hook_rejects_mismatched_session_identity(self):
         with hook_server() as req:
             for overrides, adapter in (({"name": "someone-else"}, "pi"),

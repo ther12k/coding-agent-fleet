@@ -569,8 +569,10 @@ def _acp_merge(incoming):
     older observation. Equal-time rows keep the stored row, except a
     versioned row upgrading a legacy row. A strictly newer legacy
     envelope still replaces the whole snapshot (legacy semantics).
-    Sessions absent from a versioned batch are retained and age the
-    envelope, rather than being silently dropped.
+    Versioned sessions absent from a batch are retained only within
+    the freshness window and the 50-row cap; legacy rows are never
+    retained under a v1 envelope. Legacy input replaces whole only
+    when newer than every stored row.
     """
     try:
         with open(ACP) as f:
@@ -582,13 +584,18 @@ def _acp_merge(incoming):
     if not isinstance(current, dict) or not _qi(current.get("collected_at")) \
             or not isinstance(current.get("sessions"), list):
         return incoming
-    if "schema_version" not in incoming:
-        return incoming if incoming["collected_at"] > current["collected_at"] else None
     stored = {}
     for row in current["sessions"]:
         if isinstance(row, dict) and isinstance(row.get("id"), str):
             obs = row.get("observed_at")
             stored[row["id"]] = (row, obs if _qi(obs) else current["collected_at"])
+    if "schema_version" not in incoming:
+        # Legacy replaces whole only when newer than every stored row;
+        # beating the envelope minimum would revert a session observed
+        # later than the legacy batch.
+        newest = max([obs for _, obs in stored.values()],
+                     default=current["collected_at"])
+        return incoming if incoming["collected_at"] > newest else None
     merged, accepted = [], False
     for row in incoming["sessions"]:
         prior = stored.pop(row["id"], None)
@@ -603,7 +610,16 @@ def _acp_merge(incoming):
                           else dict(old_row, observed_at=old_obs))
     if not accepted:
         return None
-    for old_row, old_obs in stored.values():
+    # Retain only versioned rows absent from this batch, and only while
+    # they are within the freshness window of the newest incoming
+    # observation: legacy rows would invalidate the v1 envelope, and
+    # retired IDs must neither pin collected_at nor grow past the
+    # 50-row schema cap. Newest retained rows fill remaining slots.
+    horizon = max(r["observed_at"] for r in incoming["sessions"]) - FEED_MAX_AGE
+    retained = [(row, obs) for row, obs in stored.values()
+                if isinstance(row.get("vm_status"), dict) and obs >= horizon]
+    retained.sort(key=lambda item: item[1], reverse=True)
+    for old_row, old_obs in retained[:max(0, 50 - len(merged))]:
         merged.append(old_row if _qi(old_row.get("observed_at"))
                       else dict(old_row, observed_at=old_obs))
     out = dict(incoming, sessions=merged)
