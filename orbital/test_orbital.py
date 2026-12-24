@@ -461,7 +461,11 @@ class MailboxHttp(HttpAuthDecision):
         code, body = self.req("POST", "/api/mailbox/compose",
                               {"recipient": "mui", "subject": "x", "body": "y"},
                               {"X-Orbital-Operator": "op-test"})
-        self.assertEqual(code, 403)  # separate send permission required, no fake send
+        self.assertEqual(code, 503)  # executor OFF: monitor-only, zero outbound
+        for path in ("/api/acp/action", "/api/acp/reconcile"):
+            code, _ = self.req("POST", path, {"operation_id": "x"},
+                               {"X-Orbital-Operator": "op-test"})
+            self.assertEqual(code, 503, path)
 
 class Dot76Regression(HttpAuthDecision):
     def test_compose_wired_send_permission_and_confirm(self):
@@ -481,6 +485,42 @@ class Dot76Regression(HttpAuthDecision):
             self.assertFalse(m["compose"]["backend_configured"])
         finally:
             del os.environ["ORBITAL_MAILBOX_COMPOSE_URL"]
+    def test_monitor_only_and_node_binding_fail_closed(self):
+        from hub import AdapterRejected
+        env = {"ORBITAL_MAILBOX_COMPOSE_URL": "http://127.0.0.1:9/x",
+               "ORBITAL_MAILBOX_SEND_TOKEN": "s", "ORBITAL_MAILBOX_TOKEN": "t",
+               "ORBITAL_ACP_BACKEND_URL": "http://127.0.0.1:9",
+               "ORBITAL_ACP_SEND_TOKEN": "s", "ORBITAL_ACP_TOKEN": "t"}
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            self.assertFalse(orbital.EXECUTOR_ON)
+            self.assertFalse(orbital._compose_configured())  # OFF wins
+            self.assertFalse(orbital._acp_configured())
+            orbital.EXECUTOR_ON = True
+            try:
+                self.assertTrue(orbital._compose_configured())
+                self.assertTrue(orbital._acp_configured())
+            finally:
+                orbital.EXECUTOR_ON = False
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.update({k: v})
+        # Node binding: unconfigured or wrong node rejected pre-effect.
+        os.environ.pop("ORBITAL_NODE_ID", None)
+        with self.assertRaises(AdapterRejected):
+            orbital.pi_adapter("send", "pi-laptop", "s1", "x", 1)
+        os.environ["ORBITAL_NODE_ID"] = "pi-laptop"
+        try:
+            with self.assertRaises(AdapterRejected):
+                orbital.pi_adapter("send", "other-node", "s1", "x", 1)
+        finally:
+            del os.environ["ORBITAL_NODE_ID"]
+        # Collector receipt: JSON whitespace success, junk/False failure.
+        self.assertTrue(collector._receipt_ok('{ "ok" : true }'))
+        self.assertFalse(collector._receipt_ok('{"ok": false}'))
+        self.assertFalse(collector._receipt_ok('ok true'))
+
     def test_old_mailbox_producer_ts_ages_stale_not_fresh(self):
         import tempfile as tf
         old = int(time.time()) - 7200
@@ -863,7 +903,8 @@ class AcpReconcileHttp(unittest.TestCase):
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         self.tmp = tempfile.mkdtemp()
-        self.old = (orbital.ACP, orbital.ACP_ACTIONS)
+        self.old = (orbital.ACP, orbital.ACP_ACTIONS, orbital.EXECUTOR_ON)
+        orbital.EXECUTOR_ON = True  # ON-path intercept tests
         orbital.ACP = os.path.join(self.tmp, "acp.json")
         orbital.ACP_ACTIONS = os.path.join(self.tmp, "acp_actions.json")
         self.posts = []; self.applied = {}
@@ -899,7 +940,7 @@ class AcpReconcileHttp(unittest.TestCase):
         self.port = self.srv.server_address[1]
     def tearDown(self):
         self.srv.shutdown(); self.backend.shutdown()
-        orbital.ACP, orbital.ACP_ACTIONS = self.old
+        orbital.ACP, orbital.ACP_ACTIONS, orbital.EXECUTOR_ON = self.old
         for k, v in self.env_old.items():
             if v is None: os.environ.pop(k, None)
             else: os.environ[k] = v

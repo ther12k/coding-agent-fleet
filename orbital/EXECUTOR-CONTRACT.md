@@ -14,6 +14,9 @@ automatic retry, never hub-restart recovery.
 - **Authz**: hub commands require the operator token (same
   `X-Orbital-Operator` as monitor APIs). No anonymous executor path.
   Executor is OFF unless `ORBITAL_EXECUTOR=1`; `/healthz` reports it.
+  OFF is monitor-only server-side: mailbox compose + ACP
+  action/reconcile 503 zero-outbound even if configured. The adapter
+  serves exactly `ORBITAL_NODE_ID`; other node ids refused pre-effect.
 - **Lease/fencing**: each node has a monotonic `lease_epoch` (SQLite WAL,
   synchronous=FULL). Takeover or re-lease after stall increments the
   epoch; every command/heartbeat carrying a stale epoch is rejected
@@ -45,7 +48,9 @@ automatic retry, never hub-restart recovery.
   cleared after confirmed executor termination. Drain/admission/
   commit run in BEGIN IMMEDIATE, atomic across Hub instances sharing
   the store; same-session admission is shared too (busy = honest
-  409, incl. stop). Adapter calls run outside the hub lock (up to 300s);
+  409 for EVERY command incl. stop/send/resume/status/start --
+  never queued behind the in-flight op, so a duplicate cannot mint
+  a new op_id and resubmit remote work). Adapter calls run outside the hub lock (up to 300s);
   heartbeat stays responsive.
 - **Commit eligibility**: after the adapter wait, epoch must still
   match AND the lease must not have expired (heartbeat age) during

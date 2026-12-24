@@ -7,6 +7,15 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 # Config via env only (no environment-specific defaults in repo):
 # ORBITAL_REPOS='[["Name","owner/repo"],...]'  ORBITAL_SSH_TARGET=user@host
 # ORBITAL_SSH_KEY / ORBITAL_SSH_KNOWN_HOSTS / ORBITAL_SSH_PROXY (optional)
+def _receipt_ok(stdout):
+    """Hook receipt is JSON; whitespace variants are still success.
+    Parse, never substring-match."""
+    try:
+        d = json.loads((stdout or "").strip())
+    except Exception:
+        return False
+    return isinstance(d, dict) and d.get("ok") is True
+
 def _repos():
     try:
         r = json.loads(os.environ.get("ORBITAL_REPOS", "[]"))
@@ -138,7 +147,10 @@ def queue_snapshot(now=None):
     except Exception:
         load1, avail, tmp = 0, 0, 0
     level = 2 if (load1 > 20 or avail < 1 or tmp > 95) else 1 if (load1 > 12 or avail < 1.5 or tmp > 85) else 0
-    return {"collected_at": _producer_ts(raw, path, now),
+    # collected_at is THIS collection instant: heartbeat_age_s is
+    # computed at `now`, and the projection adds elapsed since
+    # collected_at -- a producer/file timestamp here double-counts.
+    return {"collected_at": now,
             "counts": {k: counts.get(k, 0) for k in ("queued", "running", "suspect", "done", "failed", "cancelled")},
             "capacity": {"native_used": native, "external_used": external, "slots_used": native,
                          "max_running": 6, "external_cap": 4, "worker_cap": 4,
@@ -248,7 +260,7 @@ def main():
     cmd += [target, ssh_cmd]
     r = subprocess.run(cmd, input=json.dumps(feed), capture_output=True, text=True, timeout=90)
     print(f"prs={total} projects={len(projects)} gates={len(gates)} hook={r.stdout.strip()} rc={r.returncode}")
-    return 0 if r.returncode == 0 and '"ok":true' in r.stdout else 1
+    return 0 if r.returncode == 0 and _receipt_ok(r.stdout) else 1
 
 if __name__ == "__main__":
     sys.exit(main())

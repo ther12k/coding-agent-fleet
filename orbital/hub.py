@@ -325,17 +325,21 @@ class Hub:
             self._reject(actor, action, node_id, session_id, epoch,
                          400, "send requires text")
         sid = session_id or ("s-" + uuid.uuid4().hex[:16])
-        # Per-session serialization locally; shared in-flight admission
-        # covers other Hub instances. Stop is close-after-completion,
-        # NOT an interrupt: busy session fails fast honest 409.
+        # Per-session admission is fail-fast for EVERY command: a busy
+        # session is honest 409, never queued behind the in-flight op
+        # (a queued duplicate would mint a new op_id and submit the
+        # same remote work twice). Shared in-flight admission covers
+        # other Hub instances. Stop wording stays close-after-
+        # completion, NOT an interrupt.
         slock = self._session_lock(sid)
         try:
-            if action == "stop" and not slock.acquire(blocking=False):
+            if not slock.acquire(blocking=False):
                 self._reject(actor, action, node_id, sid, epoch, 409,
                              "session busy: stop is close-after-completion,"
-                             " not interrupt; retry after in-flight op")
-            if action != "stop":
-                slock.acquire()
+                             " not interrupt; retry after in-flight op"
+                             if action == "stop" else
+                             "session busy: in-flight op;"
+                             " retry after it completes")
             try:
                 return self._command_locked(actor, action, node_id, epoch,
                                             sid, text)

@@ -52,6 +52,11 @@ def pi_adapter(action, node, sid, text, epoch, op_id=None, base=None):
     adapter-owned disposition sentinel, never from child exit codes:
     a manager exiting 2/9 after submission is outcome-unknown."""
     from hub import AdapterUnknown, AdapterRejected, parse_disposition
+    # Node binding: this adapter serves exactly the configured node.
+    # An arbitrary leased node name must never route to the same Pi
+    # target; unconfigured binding fails closed pre-effect.
+    if not _env("ORBITAL_NODE_ID") or node != _env("ORBITAL_NODE_ID"):
+        raise AdapterRejected("node not bound to configured adapter target")
     tmpl = _env("ORBITAL_PI_ADAPTER_CMD")
     if not tmpl:
         # Known no-effect: nothing was submitted anywhere.
@@ -328,7 +333,7 @@ def _compose_configured():
     """Compose is only advertised when the full send path exists: backend
     URL + separate send permission token + backend credential. Otherwise
     the panel is honestly read-only instead of writable-but-always-403."""
-    return bool(_env("ORBITAL_MAILBOX_COMPOSE_URL")
+    return bool(EXECUTOR_ON and _env("ORBITAL_MAILBOX_COMPOSE_URL")
                 and _env("ORBITAL_MAILBOX_SEND_TOKEN")
                 and _env("ORBITAL_MAILBOX_TOKEN"))
 def _mmsg(d):
@@ -399,7 +404,7 @@ def _acp_configured():
     """Intercept controls only advertised when the full path exists:
     safe backend URL + separate send-permission token + backend credential.
     Otherwise UI is honestly read-only (no fake live claim)."""
-    return bool(_acp_backend_url() and _env("ORBITAL_ACP_SEND_TOKEN")
+    return bool(EXECUTOR_ON and _acp_backend_url() and _env("ORBITAL_ACP_SEND_TOKEN")
                 and _env("ORBITAL_ACP_TOKEN"))
 def _acp_perm(d):
     if not isinstance(d, dict): return None
@@ -1296,6 +1301,12 @@ class H(BaseHTTPRequestHandler):
             from hub import HubError
             try:
                 d = json.loads(raw)
+                if self.path in ("/api/hub/lease", "/api/hub/heartbeat",
+                                 "/api/hub/command") and (
+                        not _env("ORBITAL_NODE_ID")
+                        or not isinstance(d, dict)
+                        or d.get("node_id") != _env("ORBITAL_NODE_ID")):
+                    return self.sendb(403, '{"error":"node not bound to configured adapter target"}')
                 h = hub()
                 if self.path == "/api/hub/lease":
                     out = h.lease(d.get("node_id"), d.get("holder") or OPERATOR_ID)
@@ -1326,6 +1337,8 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self.sendb(400, '{"error":"bad hub request"}')
         if self.path == "/api/mailbox/compose":
+            if not EXECUTOR_ON:
+                return self.sendb(503, '{"error":"executor OFF: monitor-only"}')
             # Proxy to the SAME mailbox backend (owns auth/audit/kill-switch);
             # ORBITAL never stores mailbox credentials or duplicates audit.
             url = _env("ORBITAL_MAILBOX_COMPOSE_URL")
@@ -1356,6 +1369,8 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self.sendb(502, '{"error":"mailbox backend unreachable"}')
         if self.path == "/api/acp/reconcile":
+            if not EXECUTOR_ON:
+                return self.sendb(503, '{"error":"executor OFF: monitor-only"}')
             # Status-only control for a durable pending/unknown entry:
             # operator + separate ACP send permission, body is ONLY
             # operation_id, identity comes from the stored record and
@@ -1390,6 +1405,8 @@ class H(BaseHTTPRequestHandler):
                 code, body = acp_status_only(d.get("operation_id"), _status)
                 return self.sendb(code, json.dumps(body))
         if self.path == "/api/acp/action":
+            if not EXECUTOR_ON:
+                return self.sendb(503, '{"error":"executor OFF: monitor-only"}')
             # Intercept proxy to the ACP backend (owns session control).
             # Separate send permission; approval bound to the server-held
             # pending permission (hash+expiry). One durable operation

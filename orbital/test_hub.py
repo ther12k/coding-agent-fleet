@@ -194,6 +194,37 @@ class HubTest(unittest.TestCase):
             "SELECT state FROM sessions WHERE session_id='s1'").fetchone()
         self.assertEqual(row[0], "closed")
 
+    def test_overlapping_duplicate_send_fails_fast_409_adapter_once(self):
+        # Dot P2: identical overlapping sends must not queue behind the
+        # in-flight op and then submit duplicate remote work.
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def adapter(action, node, sid, text, epoch=None, op_id=None):
+            calls.append(action)
+            if action == "send":
+                entered.set(); release.wait(10)
+            return {"echo": action}
+        hub = Hub(os.path.join(self.dir, "dup.db"), adapter, now=self.clock)
+        hub.lease("pi-laptop", "h")
+        hub.command("h", "start", "pi-laptop", 1, "s1")
+        t = threading.Thread(target=lambda: hub.command(
+            "h", "send", "pi-laptop", 1, "s1", "same"))
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            for action, text in (("send", "same"), ("resume", None),
+                                 ("status", None), ("start", None)):
+                with self.assertRaises(HubError) as e:
+                    hub.command("h", action, "pi-laptop", 1, "s1", text)
+                self.assertEqual(e.exception.code, 409, action)
+                self.assertIn("session busy", e.exception.msg)
+        finally:
+            release.set()
+        t.join(5)
+        self.assertEqual(calls.count("send"), 1)  # never resubmitted
+        hub.command("h", "send", "pi-laptop", 1, "s1", "after")  # free again
+        self.assertEqual(calls.count("send"), 2)
+
     def test_lease_expiry_during_adapter_wait_discards_result(self):
         # Fake clock, no takeover/epoch change: expiry alone fences commit.
         def slow(action, node, sid, text, epoch=None, op_id=None):
@@ -550,6 +581,7 @@ class HubTest(unittest.TestCase):
         os.environ["ORBITAL_PI_ADAPTER_CMD"] = json.dumps(
             [sys.executable, script])
         os.environ["ORBITAL_ACP_SESSION"] = fake
+        os.environ["ORBITAL_NODE_ID"] = "pi-laptop"  # bound adapter target
         hub = Hub(os.path.join(self.dir, "hub.db"),
                   lambda a, n, s, t, e, op_id=None: orbital.pi_adapter(
                       a, n, s, t, e, op_id=op_id, base=self.dir))

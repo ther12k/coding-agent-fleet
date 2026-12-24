@@ -34,6 +34,7 @@ unauthorized regardless of executor config.
 | Variable | Required | Meaning |
 |---|---|---|
 | `ORBITAL_EXECUTOR` | activation only | Executor runs only when exactly `1`; `/healthz` reports ON/OFF. Unset/anything else = OFF. |
+| `ORBITAL_NODE_ID` | yes, if ON | The single node this adapter serves (e.g. `pi-laptop`). Lease/heartbeat/command for any other node id are refused 403, and the adapter rejects unbound/wrong node pre-effect. Unset = fail closed. |
 | `ORBITAL_PI_ADAPTER_CMD` | yes, if ON | JSON argv array prefix for the adapter, e.g. `["python3","/opt/orbital/pi_adapter.py"]`. Hub appends `<action> <session> <text> <epoch>`. No shell is involved. Unset/invalid JSON = adapter rejected before any effect (known no-effect). |
 
 ### Adapter side (`pi_adapter.py`)
@@ -64,6 +65,10 @@ adapter); there is no config to widen it.
 
 ## Fail-closed behaviour to expect
 
+- Executor OFF is monitor-only server-side: mailbox compose and ACP
+  action/reconcile return 503 with zero outbound, even when their
+  backend credentials are configured; projections report
+  `backend_configured: false`.
 - Adapter not configured / bad template / missing
   `ORBITAL_ACP_SESSION` → rejected, known no-effect, drain marker
   releases.
