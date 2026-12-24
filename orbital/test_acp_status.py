@@ -1,0 +1,362 @@
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener
+
+# The existing HTTP suite configures auth before importing orbital.
+from test_orbital import collector, good_acp, good_feed, good_mailbox, good_queue, orbital
+
+NOW = 1_800_000_000
+
+
+def vm_status(**overrides):
+    return {
+        "name": "sol-test", "agent": "pi", "role": "sol", "schema_version": 1,
+        "lifecycle": "busy", "error_class": "none", "controllable": True,
+        "last_activity_at": NOW - 601, "silence_seconds": 601,
+        "silence_state": "hang", "turn_started_at": NOW - 605, "turn_elapsed_seconds": 605,
+        "lane": {"role": "sol", "model": "ccs/gpt-6.2-sol", "thought": "high",
+                 "verified": True, "instance": "private-instance"},
+        "last_usage": {"fresh_this_turn": True, "after": {
+            "used": 250000, "size": 400000, "observed_ts": NOW - 700, "session_id": "private-session",
+        }},
+        "cwd": "/private/repo", "last_error": "private-message",
+        "pending_permissions": [{"decision_tokens": {"approve": "private-token"}}],
+        **overrides,
+    }
+
+
+def envelope(status=None):
+    return {"schema_version": 1, "collected_at": NOW, "sessions": [{
+        "id": "sol-test", "label": "Sol test", "adapter": "pi",
+        "vm_status": vm_status() if status is None else status,
+        "state": "idle", "capabilities": dict.fromkeys(orbital.ACP_CAPS, True),
+        "pending_permissions": ["private-token"], "transcript": ["private-prompt"],
+    }]}
+
+
+class AcpStatusContract(unittest.TestCase):
+    def test_allowlist_and_no_control_even_with_backend_configured(self):
+        with patch.object(orbital, "_acp_configured", return_value=True):
+            view = orbital.validate_acp(envelope(), now=NOW)
+        self.assertEqual(view["schema_version"], 1)
+        self.assertTrue(view["backend_configured"])
+        row, = view["sessions"]
+        self.assertEqual(row["state"], "running")
+        self.assertEqual(row["vm_status"]["lane"], {
+            "role": "sol", "model": "ccs/gpt-6.2-sol", "thought": "high", "verified": True,
+        })
+        self.assertNotIn("private", json.dumps(view))
+        self.assertEqual(row["transcript"], [])
+        self.assertEqual(row["pending_permissions"], [])
+        self.assertFalse(any(row["capabilities"].values()))
+        for action in ("steer", "interrupt", "cancel", "approve", "deny"):
+            with self.subTest(action=action):
+                self.assertEqual(orbital.validate_acp_action({
+                    "action": action, "session_id": "sol-test", "text": "x",
+                }, view, now=NOW), (None, "capability not supported by adapter"))
+        with patch.object(orbital, "_acp_configured", return_value=True):
+            self.assertEqual(orbital.validate_acp(view, now=NOW), view)
+
+    def test_schema_rejects_unsupported_versions_and_types(self):
+        for value in (None, True, 1.0, "1", 2, {}):
+            with self.subTest(value=value):
+                self.assertIsNone(orbital.validate_acp(dict(envelope(), schema_version=value), now=NOW))
+                self.assertIsNone(orbital.validate_acp(envelope(vm_status(schema_version=value)), now=NOW))
+
+    def test_nested_vm_status_never_downgrades_to_legacy(self):
+        payload = good_acp(collected_at=NOW)
+        row = payload["sessions"][0]
+        row.update(id="sol-test", label="Sol test", adapter="pi")
+        self.assertTrue(orbital.validate_acp(payload, now=NOW)["sessions"][0]["capabilities"]["cancel"])
+        row["vm_status"] = vm_status()
+        self.assertIsNone(orbital.validate_acp(payload, now=NOW))
+
+    def test_flattened_version_markers_never_downgrade_to_legacy(self):
+        payload = good_acp(collected_at=NOW)
+        self.assertTrue(orbital.validate_acp(payload, now=NOW)["sessions"][0]["capabilities"]["cancel"])
+        for value in (1, 2, None):
+            with self.subTest(value=value):
+                payload["sessions"][0]["schema_version"] = value
+                self.assertIsNone(orbital.validate_acp(payload, now=NOW))
+
+    def test_busy_boundaries_and_invalid_clock_values(self):
+        for seconds, severity in ((0, "ok"), (119.99, "ok"), (120, "warn"), (599.99, "warn"), (600, "hang")):
+            with self.subTest(seconds=seconds):
+                payload = envelope(vm_status(silence_seconds=seconds, silence_state=severity))
+                self.assertEqual(orbital.validate_acp(payload, now=NOW)["sessions"][0]["vm_status"]["silence_state"], severity)
+        for overrides in ({"silence_seconds": True}, {"silence_seconds": float("nan")},
+                          {"silence_seconds": float("inf")}, {"silence_seconds": -1},
+                          {"silence_seconds": 606}, {"silence_state": "warn"},
+                          {"turn_started_at": None}, {"lifecycle": []}, {"error_class": "private-error"}):
+            with self.subTest(overrides=overrides):
+                self.assertIsNone(orbital.validate_acp(envelope(vm_status(**overrides)), now=NOW))
+
+    def test_silence_is_sampled_not_a_timeout_or_extrapolation(self):
+        payload = envelope(vm_status(silence_seconds=119, silence_state="ok"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "acp.json")
+            path.write_text(json.dumps(payload))
+            with patch.object(orbital, "ACP", path), patch.object(orbital, "acp_operations", return_value=[]):
+                fresh, stale = (orbital.acp_projection(now=NOW + delta) for delta in (1, 3600))
+                self.assertEqual((fresh["state"], stale["state"]), ("FRESH", "STALE"))
+                for view in (fresh, stale):
+                    self.assertEqual(view["as_of"], NOW)
+                    status = view["sessions"][0]["vm_status"]
+                    self.assertEqual((status["silence_seconds"], status["silence_state"]), (119, "ok"))
+                self.assertEqual(json.loads(path.read_text()), payload)
+
+    def test_nonbusy_or_checkpoint_never_claims_a_live_hang_or_verified_lane(self):
+        for status in (vm_status(controllable=False), vm_status(lifecycle="stale", error_class="adapter_error",
+                       turn_started_at=None, turn_elapsed_seconds=None, silence_state="ok")):
+            clean = orbital.validate_acp(envelope(status), now=NOW)["sessions"][0]["vm_status"]
+            self.assertEqual(clean["silence_state"], "ok")
+            self.assertIsNone(clean["silence_seconds"])
+            self.assertFalse(clean["lane"]["verified"])
+            self.assertEqual(clean["error_class"], status["error_class"])
+        idle = vm_status(lifecycle="idle", turn_started_at=None, turn_elapsed_seconds=None, silence_state="ok")
+        self.assertEqual(orbital.validate_acp(envelope(idle), now=NOW)["sessions"][0]["vm_status"]["silence_state"], "ok")
+
+    def test_wrong_effort_and_unknown_occupancy_do_not_become_verified(self):
+        status = vm_status()
+        status["lane"]["thought"] = "max"
+        status["last_usage"]["fresh_this_turn"] = False
+        clean = orbital.validate_acp(envelope(status), now=NOW)["sessions"][0]["vm_status"]
+        self.assertEqual(clean["lane"], {"role": "sol", "model": None, "thought": None, "verified": False})
+        self.assertIsNone(clean["last_usage"])
+
+
+@contextmanager
+def hook_server():
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), orbital.H) as srv, \
+         patch.multiple(orbital, **{k: os.path.join(tmp, k) for k in ("FEED", "QUEUE", "MAILBOX", "ACP", "ACP_ACTIONS")}):
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        client = build_opener()
+
+        def req(path, data=None, **headers):
+            url = f"http://127.0.0.1:{srv.server_address[1]}{path}"
+            if data is not None and not isinstance(data, bytes):
+                data = json.dumps(data).encode()
+            try:
+                with client.open(Request(url, data, headers), timeout=3) as response:
+                    return response.status, json.load(response)
+            except HTTPError as error:
+                with error:
+                    return error.code, json.load(error)
+
+        try:
+            yield req
+        finally:
+            srv.shutdown()
+            thread.join(timeout=3)
+
+
+class AcpStatusHttp(unittest.TestCase):
+    hook = {"Authorization": "Bearer hook-test"}
+    op = {"X-Orbital-Operator": "op-test"}
+    send = {**op, "X-Orbital-Acp-Send": "send-test"}
+    cancel = {"action": "cancel", "session_id": "sol-test", "operation_id": "cancel-v1-test"}
+
+    @patch.dict(os.environ, {"ORBITAL_ACP_BACKEND_URL": "http://127.0.0.1:1/action",
+                            "ORBITAL_ACP_SEND_TOKEN": "send-test", "ORBITAL_ACP_TOKEN": "backend-test"})
+    def test_hook_roundtrip_and_no_new_dispatch(self):
+        with hook_server() as req:
+            self.assertEqual(req("/api/acp")[0], 401)
+            payload = dict(envelope(), collected_at=int(time.time()))
+            code, receipt = req("/hook", good_feed(acp=payload), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            path = Path(orbital.ACP)
+            clean = json.loads(path.read_text())
+            self.assertNotIn("private", json.dumps(clean))
+            code, view = req("/api/acp", **self.op)
+            self.assertEqual((code, view["schema_version"], view["state"]), (200, 1, "FRESH"))
+            with patch("urllib.request.build_opener") as opener:
+                code, result = req("/api/acp/action", self.cancel, **self.send)
+                self.assertEqual((code, result["error"]), (503, "executor OFF: monitor-only"))
+                opener.return_value.open.assert_not_called()
+            self.assertFalse(Path(orbital.ACP_ACTIONS).exists())
+            _, rejected = req("/hook", good_feed(acp=dict(payload, schema_version=2)), **self.hook)
+            self.assertEqual(rejected["ignored"], ["acp"])
+            self.assertEqual(json.loads(path.read_text()), clean)
+
+    @patch.dict(os.environ, {"ORBITAL_ACP_BACKEND_URL": "http://127.0.0.1:1/action",
+                            "ORBITAL_ACP_SEND_TOKEN": "send-test", "ORBITAL_ACP_TOKEN": "backend-test"})
+    def test_out_of_order_acp_cannot_replace_v1_or_restore_cancel(self):
+        captured = int(time.time()) - 60
+        legacy = good_acp(collected_at=captured - 60)
+        legacy["sessions"][0].update(id=self.cancel["session_id"], label="Sol test", adapter="pi")
+        with hook_server() as req:
+            code, receipt = req("/hook", good_feed(acp=dict(envelope(), collected_at=captured)), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            path = Path(orbital.ACP)
+            previous = path.read_bytes()
+            for delayed in (legacy, dict(legacy, collected_at=captured),
+                            dict(envelope(), collected_at=captured - 1),
+                            dict(envelope(), collected_at=captured)):
+                with self.subTest(version=delayed.get("schema_version"), captured=delayed["collected_at"]):
+                    self.assertLess(int(time.time()) - delayed["collected_at"], orbital.FEED_MAX_AGE)
+                    code, receipt = req("/hook", good_feed(acp=delayed, pr_total=2), **self.hook)
+                    self.assertEqual((code, receipt["feed"]), (200, True))
+                    with patch.object(orbital, "acp_dispatch", return_value=(200, {})) as dispatch:
+                        code, result = req("/api/acp/action", self.cancel, **self.send)
+                        dispatch.assert_not_called()
+                        self.assertEqual((code, result["error"]), (503, "executor OFF: monitor-only"))
+                    self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+                    self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(req("/api/feed", **self.op)[1]["pr_total"], 2)
+            newer = dict(legacy, collected_at=captured + 1)
+            code, receipt = req("/hook", good_feed(acp=newer), **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            self.assertNotIn("schema_version", view)
+            self.assertEqual(view["as_of"], captured + 1)
+            self.assertTrue(view["sessions"][0]["capabilities"]["cancel"])
+
+    def test_direct_hook_rejects_mismatched_session_identity(self):
+        with hook_server() as req:
+            for overrides, adapter in (({"name": "someone-else"}, "pi"),
+                                       ({"agent": "claude"}, "pi"), ({}, "claude")):
+                with self.subTest(overrides=overrides, adapter=adapter):
+                    payload = dict(envelope(vm_status(**overrides)), collected_at=int(time.time()))
+                    payload["sessions"][0]["adapter"] = adapter
+                    code, receipt = req("/hook", good_feed(acp=payload), **self.hook)
+                    self.assertEqual((code, receipt["feed"], receipt["acp"], receipt["ignored"]),
+                                     (200, True, False, ["acp"]))
+                    self.assertFalse(Path(orbital.ACP).exists())
+
+    def test_direct_hook_never_verifies_non_pi_or_opposing_role(self):
+        with hook_server() as req:
+            base = int(time.time())
+            for index, (overrides, adapter) in enumerate(
+                    (({"agent": "claude"}, "claude"), ({"role": "astra"}, "pi"))):
+                with self.subTest(overrides=overrides):
+                    # Strictly increasing: an equal-time snapshot cannot
+                    # prove it is newer and must not replace the first.
+                    payload = dict(envelope(vm_status(**overrides)), collected_at=base + index)
+                    payload["sessions"][0]["adapter"] = adapter
+                    code, receipt = req("/hook", good_feed(acp=payload), **self.hook)
+                    self.assertEqual((code, receipt["acp"]), (200, True))
+                    view = req("/api/acp", **self.op)[1]
+                    self.assertEqual(view["sessions"][0]["vm_status"]["lane"],
+                                     {"role": "sol", "verified": False, "model": None, "thought": None})
+
+
+class AcpStatusCollector(unittest.TestCase):
+    @patch.dict(os.environ, {"ORBITAL_ACP_SESSION": "./fake-manager.py", "ORBITAL_ACP_MONITOR_SESSIONS": "sol-test"})
+    def test_status_only_and_safe_wire_payload(self):
+        with patch.object(collector.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(vm_status()))) as run, patch.object(collector.time, "time", return_value=NOW):
+            payload = collector.acp_snapshot()
+        run.assert_called_once_with([sys.executable, os.path.abspath("fake-manager.py"), "status", "--", "sol-test"],
+                                    capture_output=True, text=True, timeout=3, check=True)
+        self.assertNotIn("private", json.dumps(payload))
+        view = orbital.validate_acp(json.loads(json.dumps(payload)), now=NOW)
+        self.assertEqual(view["sessions"][0]["vm_status"]["last_usage"]["after"], {
+            "used": 250000, "size": 400000, "observed_ts": NOW - 700,
+        })
+
+    @patch.dict(os.environ, {"ORBITAL_ACP_SESSION": "/tmp/manager",
+                             "ORBITAL_ACP_MONITOR_SESSIONS": "sol-test astra-test"})
+    def test_envelope_orders_by_oldest_observation_not_batch_start(self):
+        # Overlapping collectors: this batch reads sol-test at NOW, then is
+        # delayed before astra-test at NOW+30. Its envelope must order at
+        # NOW (oldest observation), so a snapshot that observed sol-test
+        # newer than NOW cannot be overwritten by this delayed batch even
+        # though the batch finished last.
+        statuses = [subprocess.CompletedProcess([], 0, stdout=json.dumps(vm_status())),
+                    subprocess.CompletedProcess([], 0, stdout=json.dumps(
+                        vm_status(name="astra-test")))]
+        with patch.object(collector.subprocess, "run", side_effect=statuses), \
+             patch.object(collector.time, "time", side_effect=[NOW, NOW + 30, NOW + 30]):
+            payload = collector.acp_snapshot()
+        self.assertEqual(payload["collected_at"], NOW)
+        self.assertEqual([row["id"] for row in payload["sessions"]],
+                         ["sol-test", "astra-test"])
+
+    @patch.dict(os.environ, {"ORBITAL_ACP_SESSION": "/tmp/manager", "ORBITAL_ACP_MONITOR_SESSIONS": "sol-test"})
+    def test_mismatched_status_or_timeout_does_not_refresh_feed(self):
+        with patch.object(collector.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, stdout=json.dumps(vm_status(name="wrong"))),
+                subprocess.TimeoutExpired("status", 3),
+        ]):
+            self.assertIsNone(collector._safe(collector.acp_snapshot))
+            self.assertIsNone(collector._safe(collector.acp_snapshot))
+
+    def run_collector(self, run, *, queue=None, mailbox=None, acp=None):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"ORBITAL_SSH_TARGET": "test.invalid"}), \
+             patch.multiple(collector, BASE=tmp, REPOS=[]), \
+             patch.object(collector, "queue_snapshot", return_value=queue), \
+             patch.object(collector, "mailbox_snapshot", return_value=mailbox), \
+             patch.object(collector, "acp_snapshot", return_value=acp), \
+             patch.object(collector.subprocess, "run", side_effect=run), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            Path(tmp, "hook.env").write_text("ORBITAL_HOOK_TOKEN=hook-test\n")
+            return collector.main()
+
+    def test_large_valid_feed_lands_without_acp_but_small_feed_includes_it(self):
+        now = int(time.time())
+        queue = good_queue()
+        job = {k: v for k, v in queue["jobs"][0].items() if k not in ("claim_token", "brief")}
+        queue["jobs"] = [dict(job, id=f"job-{i}", title="j" * 155, result="r" * 175)
+                         for i in range(50)]
+        mailbox = good_mailbox(messages=[dict(id=f"msg-{i}", thread_id=f"thread-{i}",
+                                             sender="dot", recipient="muse", done=False,
+                                             subject="s" * 86 + " ·", ts=now)
+                                         for i in range(150)])
+        acp = dict(envelope(), collected_at=now)
+        row = acp["sessions"][0]
+        acp["sessions"] = [dict(row, id=f"sol-test-{i}", label=f"Sol test {i}",
+                                vm_status=dict(row["vm_status"], name=f"sol-test-{i}")) for i in range(10)]
+        acp = orbital.validate_acp(acp)
+        self.assertEqual(len(acp["sessions"]), 10)
+
+        with hook_server() as req:
+            def post(cmd, *, input, **kwargs):
+                wire = input.encode("utf-8")
+                code, receipt = req("/hook", wire, Authorization="Bearer hook-test")
+                payload = json.loads(wire)
+                if "queue" in payload:
+                    base = {k: v for k, v in payload.items() if k != "acp"}
+                    self.assertLessEqual(len(json.dumps(base).encode("utf-8")), 65536)
+                    self.assertGreater(len(json.dumps(dict(base, acp=acp)).encode("utf-8")), 65536)
+                    self.assertEqual((code, receipt), (200, {"ok": True, "feed": True, "queue": True,
+                                                             "mailbox": True, "acp": False, "ignored": []}))
+                    self.assertNotIn("acp", payload)
+                else:
+                    self.assertEqual((code, receipt["acp"]), (200, True))
+                    self.assertEqual(len(payload["acp"]["sessions"]), 10)
+                # Isolate the size regression from receipt parsing: the old
+                # collector recognizes a compact success receipt.
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(receipt, separators=(",", ":")))
+
+            self.assertEqual(self.run_collector(post, acp=acp), 0)
+            previous = Path(orbital.ACP).read_bytes()
+            self.assertEqual(self.run_collector(post, queue=queue, mailbox=mailbox, acp=acp), 0)
+            self.assertEqual(Path(orbital.ACP).read_bytes(), previous)
+
+    def test_hook_receipt_requires_successful_transport_and_json_true(self):
+        for rc, receipt, exit_code in (
+            (0, '{"ok": true, "feed": true}', 0),
+            (0, '{"ok":true}', 0),
+            (1, '{"ok":true}', 1),
+            (0, '{"ok":false}', 1),
+            (0, '{"ok":1}', 1),
+            (0, '[{"ok":true}]', 1),
+            (0, 'garbage {"ok":true}', 1),
+        ):
+            with self.subTest(rc=rc, receipt=receipt):
+                result = self.run_collector(lambda cmd, **_: subprocess.CompletedProcess(cmd, rc, stdout=receipt))
+                self.assertEqual(result, exit_code)

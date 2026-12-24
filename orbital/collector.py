@@ -2,7 +2,7 @@
 """ORBITAL feed collector (VM, scheduler fallback 15m).
 Kumpulkan PR terbuka nyata via gh, POST ke Oracle /hook (Bearer dari hook.env 600).
 Tidak realtime, tidak invent data: skor Dot/Gemini hanya dari scores.json lokal bila ada."""
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 BASE = os.path.dirname(os.path.abspath(__file__))
 # Config via env only (no environment-specific defaults in repo):
 # ORBITAL_REPOS='[["Name","owner/repo"],...]'  ORBITAL_SSH_TARGET=user@host
@@ -195,6 +195,33 @@ def mailbox_snapshot(now=None):
     # Producer timestamp, not polling time: stale mailbox ages to STALE.
     return {"collected_at": _producer_ts(raw, path, now), "messages": out}
 
+def acp_snapshot():
+    """Opt-in local VM status only; never invoke a mutation or send raw status."""
+    manager = os.environ.get("ORBITAL_ACP_SESSION", "")
+    names = os.environ.get("ORBITAL_ACP_MONITOR_SESSIONS", "").split()
+    if not manager or not 1 <= len(names) <= 10 or len(set(names)) != len(names):
+        return None
+    if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", n) or n in (".", "..") for n in names):
+        return None
+    from orbital import validate_acp
+    rows = []
+    observed = []
+    for name in names:
+        result = subprocess.run([sys.executable, os.path.abspath(os.path.expanduser(manager)),
+                                 "status", "--", name],
+                                capture_output=True, text=True, timeout=3, check=True)
+        # Order by observation, not batch start: the envelope is only as
+        # fresh as its oldest session read, so a delayed collector that
+        # read a session earlier cannot overwrite a newer observation
+        # just because its batch started (or finished) later.
+        observed.append(int(time.time()))
+        status = json.loads(result.stdout)
+        if not isinstance(status, dict) or status.get("name") != name:
+            return None
+        rows.append({"id": name, "label": name, "adapter": status.get("agent"), "vm_status": status})
+    return validate_acp({"schema_version": 1, "collected_at": min(observed), "sessions": rows})
+
+
 def main():
     scores = {}
     try:
@@ -240,6 +267,16 @@ def main():
     mb = _safe(mailbox_snapshot)
     if mb is not None:
         feed["mailbox"] = mb
+    acp = _safe(acp_snapshot)
+    payload = json.dumps(feed)
+    if acp is not None:
+        from orbital import MAX_POST_BYTES
+        # ACP is optional; don't let it turn a deliverable feed into a 413.
+        with_acp = json.dumps(dict(feed, acp=acp))
+        if len(with_acp.encode("utf-8")) <= MAX_POST_BYTES:
+            payload = with_acp
+        else:
+            print("ACP snapshot omitted: hook body limit", file=sys.stderr)
     token = ""
     for line in open(os.path.join(BASE, "hook.env")):
         if line.startswith("ORBITAL_HOOK_TOKEN="):
@@ -262,7 +299,7 @@ def main():
     if os.environ.get("ORBITAL_SSH_PROXY"):
         cmd += ["-o", "ProxyCommand=" + os.environ["ORBITAL_SSH_PROXY"]]
     cmd += [target, ssh_cmd]
-    r = subprocess.run(cmd, input=json.dumps(feed), capture_output=True, text=True, timeout=90)
+    r = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=90)
     print(f"prs={total} projects={len(projects)} gates={len(gates)} hook={r.stdout.strip()} rc={r.returncode}")
     return 0 if r.returncode == 0 and _receipt_ok(r.stdout) else 1
 

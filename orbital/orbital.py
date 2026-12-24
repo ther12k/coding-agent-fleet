@@ -24,6 +24,7 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 STATUSES = {"running", "passed", "pending", "failed", "stale", "offline"}
 ACTIONS = {"PUSH", "MERGE-GATE", "MERGE", "DEPLOY"}
 FEED_MAX_AGE = 1800  # 30m freshness for decisions/fresh label
+MAX_POST_BYTES = 65536
 
 def _env(name):
     if os.environ.get(name):
@@ -393,6 +394,83 @@ def mailbox_projection(now=None):
 
 ACP_STATES = {"running", "idle", "waiting", "done", "failed", "closed", "offline"}
 ACP_CAPS = ("steer", "interrupt", "cancel", "permission")
+ACP_STATUS_VERSION = 1
+ACP_LIFECYCLE_STATES = {
+    "starting": "waiting", "ready": "idle", "idle": "idle", "busy": "running",
+    "error": "failed", "closing": "waiting", "closed": "closed", "stale": "offline",
+}
+ACP_ERROR_CLASSES = {
+    "none", "rate_limit_429", "upstream_503", "timeout", "adapter_error",
+    "context_blocked", "lane_blocked",
+}
+ACP_VERIFIED_LANES = {
+    "sol": ("ccs/gpt-6.2-sol", "high"), "astra": ("ccs/gpt-6.3-astra", "max"),
+}
+ACP_CLOCK_FIELDS = ("last_activity_at", "silence_seconds", "turn_started_at", "turn_elapsed_seconds")
+
+
+def _acp_vm_status(d, *, session_id, adapter):
+    """Allow-list the VM status, not raw daemon state, errors or credentials."""
+    if (not isinstance(d, dict) or type(d.get("schema_version")) is not int
+            or d["schema_version"] != ACP_STATUS_VERSION):
+        return None
+    # Sanitized snapshots omit these fields; raw declarations, if present,
+    # must identify the same session and adapter as the enclosing row.
+    if ("name" in d and d["name"] != session_id) or ("agent" in d and d["agent"] != adapter):
+        return None
+    phase, error = d.get("lifecycle"), d.get("error_class")
+    if not isinstance(phase, str) or phase not in ACP_LIFECYCLE_STATES:
+        return None
+    if not isinstance(error, str) or error not in ACP_ERROR_CLASSES:
+        return None
+    for key in ACP_CLOCK_FIELDS:
+        if key not in d:
+            return None
+        value = d[key]
+        if value is not None and (type(value) not in (int, float) or not 0 <= value <= 10**12):
+            return None
+    started, elapsed, silence = (d[k] for k in ("turn_started_at", "turn_elapsed_seconds", "silence_seconds"))
+    if (started is None) != (elapsed is None) or (phase != "busy" and elapsed is not None):
+        return None
+    if phase == "busy" and silence is not None and (elapsed is None or silence > elapsed):
+        return None
+    # Durations come from the daemon's monotonic clock at observation time.
+    # Never extrapolate from wall timestamps or age a snapshot into a hang.
+    severity = "ok"
+    if phase == "busy" and silence is not None:
+        severity = "hang" if silence >= 600 else "warn" if silence >= 120 else "ok"
+    if d.get("silence_state") != severity:
+        return None
+    # Checkpoint fallback can have lifecycle busy with timing unknown.
+    live = d.get("controllable") is True and phase in ("ready", "idle", "busy")
+    if not live:
+        # Preserve lifecycle and error, but do not portray checkpoint timing
+        # or lane verification as a fresh observation from the daemon socket.
+        severity = "ok"
+    lane = d.get("lane")
+    clean_lane = None
+    if isinstance(lane, dict) and isinstance(lane.get("role"), str):
+        role = lane["role"]
+        if role in ACP_VERIFIED_LANES:
+            model, thought = ACP_VERIFIED_LANES[role]
+            verified = (live and adapter == "pi" and ("role" not in d or d["role"] == role)
+                        and lane.get("verified") is True
+                        and (lane.get("model"), lane.get("thought")) == (model, thought))
+            clean_lane = {"role": role, "verified": verified,
+                          "model": model if verified else None, "thought": thought if verified else None}
+    # Keep last measured occupancy (never billing or live dispatch evidence).
+    usage = d.get("last_usage")
+    sample = usage.get("after") if isinstance(usage, dict) and usage.get("fresh_this_turn") is True else None
+    clean_usage = None
+    if isinstance(sample, dict):
+        used, size = sample.get("used"), sample.get("size")
+        ts = sample.get("observed_ts")
+        if (_qi(used) and _qi(size, lo=1) and type(ts) in (int, float) and 0 < ts <= 10**12):
+            clean_usage = {"fresh_this_turn": True, "after": {"used": used, "size": size, "observed_ts": ts}}
+    return {"schema_version": ACP_STATUS_VERSION, "lifecycle": phase, "error_class": error,
+            **{k: d[k] if live else None for k in ACP_CLOCK_FIELDS}, "silence_state": severity,
+            "controllable": live, "lane": clean_lane, "last_usage": clean_usage}
+
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 def _safe_backend_url(url):
     if url.startswith("https://") or re.match(r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$)", url):
@@ -415,12 +493,23 @@ def _acp_perm(d):
     if not _qi(d.get("expires_at")): return None
     return {"request_id": d["request_id"], "tool": d["tool"], "summary": d["summary"],
             "action_hash": d["action_hash"], "expires_at": d["expires_at"]}
-def _acp_session(d):
-    if not isinstance(d, dict): return None
+def _acp_session(d, versioned=False):
+    # A version marker belongs on the envelope or in vm_status, never
+    # on the session row (where ignoring it could grant legacy controls).
+    if not isinstance(d, dict) or "schema_version" in d: return None
     if not _s(d.get("id"), 128) or not d["id"]: return None
     if not _s(d.get("label"), 160) or not d["label"]: return None
     if not _s(d.get("adapter"), 80): return None
-    if d.get("state") not in ACP_STATES: return None
+    if versioned:
+        status = _acp_vm_status(d.get("vm_status"), session_id=d["id"], adapter=d["adapter"])
+        if status is None: return None
+        # v1 is a monitoring contract, not a control handshake. No v1
+        # record may inherit actionable legacy flags, transcript or tokens.
+        return {"id": d["id"], "label": d["label"], "adapter": d["adapter"],
+                "state": ACP_LIFECYCLE_STATES[status["lifecycle"]], "vm_status": status,
+                "capabilities": dict.fromkeys(ACP_CAPS, False), "transcript": [], "pending_permissions": []}
+    if "vm_status" in d or not isinstance(d.get("state"), str) or d["state"] not in ACP_STATES:
+        return None
     caps = d.get("capabilities", {})
     if not isinstance(caps, dict): return None
     ccaps = {}
@@ -442,23 +531,52 @@ def validate_acp(d, now=None):
     """Strict ACP session snapshot from collector hook; cleaned or None."""
     now = int(now or time.time())
     if not isinstance(d, dict): return None
+    versioned = "schema_version" in d
+    if versioned and (type(d["schema_version"]) is not int or d["schema_version"] != ACP_STATUS_VERSION):
+        return None
     ca = d.get("collected_at")
     if not _qi(ca) or ca > now + 300 or ca < now - 7 * 86400: return None
     sessions = d.get("sessions")
     if not isinstance(sessions, list) or len(sessions) > 50: return None
-    cs = [_acp_session(x) for x in sessions]
+    cs = [_acp_session(x, versioned=versioned) for x in sessions]
     if any(x is None for x in cs): return None
     if len({s["id"] for s in cs}) != len(cs): return None
     return {"source": "REAL-ACP", "collected_at": ca, "as_of": ca, "sessions": cs,
+            **({"schema_version": ACP_STATUS_VERSION} if versioned else {}),
             "backend_configured": _acp_configured(),
             "steer_semantics": "queued-next-turn"}
+
+
+def _acp_snapshot_can_replace(incoming):
+    """Compare against the persisted capture time while the hook holds LOCK."""
+    try:
+        with open(ACP) as f:
+            current = json.load(f)
+    except (FileNotFoundError, ValueError, RecursionError):
+        return True  # no usable snapshot to protect
+    except OSError:
+        return False  # can't establish order if the file can't be read
+    previous = current.get("collected_at") if isinstance(current, dict) else None
+    if not _qi(previous):
+        return True
+    captured = incoming["collected_at"]
+    if captured != previous:
+        return captured > previous
+    # Timestamps have one-second resolution; an equal-time observation
+    # cannot prove it is newer, so first wins. The only tie that replaces
+    # is a versioned upgrade over a legacy snapshot. A strictly newer
+    # legacy observation still can.
+    return "schema_version" not in current and "schema_version" in incoming
+
+
 def acp_projection(now=None):
     now = int(now or time.time())
     empty = {"sessions": [], "backend_configured": _acp_configured(),
              "steer_semantics": "queued-next-turn",
              "operations": acp_operations()}
     try:
-        raw = json.load(open(ACP))
+        with open(ACP) as f:
+            raw = json.load(f)
     except FileNotFoundError:
         return {"source": "MISSING", "state": "OFFLINE", "as_of": None, **empty}
     except Exception:
@@ -1240,7 +1358,7 @@ class H(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", ""))
         except Exception:
             return self.sendb(411, '{"error":"content-length required"}')
-        if n < 0 or n > 65536:
+        if n < 0 or n > MAX_POST_BYTES:
             return self.sendb(413, '{"error":"too large"}')
         try:
             raw = self.rfile.read(n)
@@ -1278,9 +1396,12 @@ class H(BaseHTTPRequestHandler):
                 if mb is not None:
                     atomic_write(MAILBOX, mb)
                 if acp is not None:
-                    atomic_write(ACP, acp)
-            # Ignored (invalid) projections are reported, never silent:
-            # the caller learns its snapshot was not applied.
+                    if _acp_snapshot_can_replace(acp):
+                        atomic_write(ACP, acp)
+                    else:
+                        acp = None
+            # Report ignored projections so the caller knows they weren't
+            # applied (invalid, or ACP could not replace a newer copy).
             ignored = [n for n, present, val in
                        (("queue", "queue" in payload, q),
                         ("mailbox", "mailbox" in payload, mb),
@@ -1288,7 +1409,7 @@ class H(BaseHTTPRequestHandler):
                        if present and val is None]
             if ignored:
                 EVENTS.append({"ts": int(time.time()),
-                               "event": "projection ignored (invalid): " + ",".join(ignored)})
+                               "event": "projection ignored: " + ",".join(ignored)})
             EVENTS.append({"ts": int(time.time()), "event": "feed updated"})
             return self.sendb(200, json.dumps(
                 {"ok": True, "feed": True,

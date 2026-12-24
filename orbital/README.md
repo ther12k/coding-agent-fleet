@@ -38,6 +38,51 @@ ORBITAL_SSH_PROXY='nc -X connect -x proxy:3130 %h %p'
 python3 collector.py
 ```
 
+### ACP VM status (schema v1, read-only)
+
+Opt in on the collector with `ORBITAL_ACP_SESSION=/path/to/acp_session.py` and
+`ORBITAL_ACP_MONITOR_SESSIONS='name-one name-two'` (at most ten explicit local
+session names). The collector calls only `acp_session.py status` and passes a
+sanitized `acp` projection to the existing authenticated `/hook`. The collector
+omits ACP if the status read fails, the session identity does not match, or
+including ACP would put the serialized request over 65,536 bytes. The last
+accepted ACP snapshot ages normally. No service or executor configuration
+is changed.
+
+`GET /api/acp` with the operator token returns the `schema_version: 1` snapshot,
+if present. `as_of` is the oldest session observation in the batch, not
+batch start or poll time, so a delayed collector cannot overwrite a newer
+observation. Each `vm_status` carries:
+
+- `lifecycle` and `error_class`, using the VM status vocabulary; no raw errors.
+- The upstream `last_activity_at`, `turn_started_at`, `turn_elapsed_seconds`,
+  `silence_seconds` and `silence_state`. Busy-only `warn` starts at 120s and
+  `hang` at 600s. These are observations at `as_of`, not deadlines. They do
+  not age forward in ORBITAL, cancel a turn, or signal a process. Checkpoint
+  fallback keeps lifecycle but returns null clock fields.
+- The source `controllable` flag means the VM daemon answered live status; it
+  does **not** authorize ORBITAL controls. `lane.verified` reflects a live VM
+  Pi attestation matching Sol High or Astra Max exactly, not a model guess.
+  A non-Pi adapter or conflicting declared role disables verification. A
+  nested session name or adapter that contradicts the enclosing row rejects
+  the ACP snapshot.
+- `last_usage.after` contains the last measured context `used`, `size`, and
+  `observed_ts` if reported. This is historical occupancy, not billing or
+  dispatch evidence. The live 272,000-token CCS cap, fresh usage check and
+  headroom policy belong to the VM manager, not the projection.
+
+Unsupported or misplaced versions are rejected. `/hook` ignores older ACP
+observations without blocking the core feed; an equal-time snapshot cannot
+prove it is newer and does not replace the stored one, except a v1 upgrade
+over legacy data. Valid, newer unversioned snapshots retain their legacy
+behavior. All v1 rows have disabled action capabilities and no transcript
+or pending permissions; no daemon IDs or decision tokens are forwarded.
+A future control slice must negotiate adapter capabilities, keep queued send
+and per-turn wait separate, and bind cancel to the active
+turn without invoking close or kill. Bidirectional permissions require
+turn-scoped, expiring decisions bound to the daemon's pending request; the
+read-only status feed cannot grant them.
+
 ## Deploy
 ```bash
 mkdir -p /opt/orbital && cp orbital.py /opt/orbital/
@@ -56,8 +101,9 @@ semantics: [`EXECUTOR-CONTRACT.md`](EXECUTOR-CONTRACT.md). Aktivasi/deploy
 bukan bagian merge — executor tetap OFF sampai operator mengaktifkan.
 
 ## Test
+From the repository root:
 ```bash
-cd orbital && python3 -m unittest test_orbital -v
+python3 -m unittest discover -s orbital -v
 ```
 
 ## Rollback
