@@ -218,7 +218,8 @@ def acp_snapshot():
         status = json.loads(result.stdout)
         if not isinstance(status, dict) or status.get("name") != name:
             return None
-        rows.append({"id": name, "label": name, "adapter": status.get("agent"), "vm_status": status})
+        rows.append({"id": name, "label": name, "adapter": status.get("agent"),
+                     "observed_at": observed[-1], "vm_status": status})
     return validate_acp({"schema_version": 1, "collected_at": min(observed), "sessions": rows})
 
 

@@ -72,7 +72,9 @@ observation. Each `vm_status` carries:
   headroom policy belong to the VM manager, not the projection.
 
 Unsupported or misplaced versions are rejected. `/hook` ignores older ACP
-observations without blocking the core feed; an equal-time snapshot cannot
+observations without blocking the core feed; per-session `observed_at` ordering: a delayed batch updates only rows it
+observed later and cannot revert a session to an older observation. An
+equal-time snapshot cannot
 prove it is newer and does not replace the stored one, except a v1 upgrade
 over legacy data. Valid, newer unversioned snapshots retain their legacy
 behavior. All v1 rows have disabled action capabilities and no transcript

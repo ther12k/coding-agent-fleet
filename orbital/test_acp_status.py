@@ -224,6 +224,47 @@ class AcpStatusHttp(unittest.TestCase):
             self.assertEqual(view["as_of"], captured + 1)
             self.assertTrue(view["sessions"][0]["capabilities"]["cancel"])
 
+    def test_crossed_batch_rows_cannot_revert_newer_session(self):
+        # Dot/Sol P2 regression: batch A reads sol at base, astra at
+        # base+30 (busy) and posts first. Delayed batch B reads sol at
+        # base+10, astra at base+20 (idle) and posts second. B's sol row
+        # is newer and lands; its astra row is older and must not revert
+        # astra from busy to idle while the envelope stays fresh.
+        base = int(time.time()) - 120
+        def batch(sol_obs, astra_obs, astra_lifecycle):
+            return {"schema_version": 1, "collected_at": min(sol_obs, astra_obs),
+                    "sessions": [
+                        {"id": "sol-test", "label": "sol-test", "adapter": "pi",
+                         "observed_at": sol_obs, "vm_status": vm_status()},
+                        {"id": "astra-test", "label": "astra-test", "adapter": "pi",
+                         "observed_at": astra_obs,
+                         "vm_status": vm_status(
+                             name="astra-test", lifecycle=astra_lifecycle,
+                             **({} if astra_lifecycle == "busy" else {
+                                 "turn_started_at": None,
+                                 "turn_elapsed_seconds": None,
+                                 "silence_seconds": 0, "silence_state": "ok"}))}]}
+        with hook_server() as req:
+            code, receipt = req("/hook", good_feed(acp=batch(base, base + 30, "busy")),
+                                **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            code, receipt = req("/hook", good_feed(acp=batch(base + 10, base + 20, "idle")),
+                                **self.hook)
+            self.assertEqual((code, receipt["acp"]), (200, True))
+            view = req("/api/acp", **self.op)[1]
+            rows = {row["id"]: row for row in view["sessions"]}
+            self.assertEqual(rows["sol-test"]["observed_at"], base + 10)
+            self.assertEqual(rows["astra-test"]["observed_at"], base + 30)
+            self.assertEqual(rows["astra-test"]["vm_status"]["lifecycle"], "busy")
+            self.assertEqual(view["as_of"], base + 10)
+            # A fully older replay accepts no row and is ignored whole.
+            code, receipt = req("/hook", good_feed(acp=batch(base + 5, base + 25, "idle")),
+                                **self.hook)
+            self.assertEqual((receipt["acp"], receipt["ignored"]), (False, ["acp"]))
+            view = req("/api/acp", **self.op)[1]
+            rows = {row["id"]: row for row in view["sessions"]}
+            self.assertEqual(rows["astra-test"]["vm_status"]["lifecycle"], "busy")
+
     def test_direct_hook_rejects_mismatched_session_identity(self):
         with hook_server() as req:
             for overrides, adapter in (({"name": "someone-else"}, "pi"),
@@ -282,8 +323,8 @@ class AcpStatusCollector(unittest.TestCase):
              patch.object(collector.time, "time", side_effect=[NOW, NOW + 30, NOW + 30]):
             payload = collector.acp_snapshot()
         self.assertEqual(payload["collected_at"], NOW)
-        self.assertEqual([row["id"] for row in payload["sessions"]],
-                         ["sol-test", "astra-test"])
+        self.assertEqual([(row["id"], row["observed_at"]) for row in payload["sessions"]],
+                         [("sol-test", NOW), ("astra-test", NOW + 30)])
 
     @patch.dict(os.environ, {"ORBITAL_ACP_SESSION": "/tmp/manager", "ORBITAL_ACP_MONITOR_SESSIONS": "sol-test"})
     def test_mismatched_status_or_timeout_does_not_refresh_feed(self):

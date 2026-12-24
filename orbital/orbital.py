@@ -506,6 +506,7 @@ def _acp_session(d, versioned=False):
         # v1 is a monitoring contract, not a control handshake. No v1
         # record may inherit actionable legacy flags, transcript or tokens.
         return {"id": d["id"], "label": d["label"], "adapter": d["adapter"],
+                "observed_at": d.get("observed_at"),
                 "state": ACP_LIFECYCLE_STATES[status["lifecycle"]], "vm_status": status,
                 "capabilities": dict.fromkeys(ACP_CAPS, False), "transcript": [], "pending_permissions": []}
     if "vm_status" in d or not isinstance(d.get("state"), str) or d["state"] not in ACP_STATES:
@@ -525,6 +526,7 @@ def _acp_session(d, versioned=False):
     if any(x is None for x in cperms): return None
     if len({p["request_id"] for p in cperms}) != len(cperms): return None
     return {"id": d["id"], "label": d["label"], "adapter": d["adapter"],
+            "observed_at": d.get("observed_at"),
             "state": d["state"], "capabilities": ccaps, "transcript": tr,
             "pending_permissions": cperms}  # whitelist: env/token/cwd never projected
 def validate_acp(d, now=None):
@@ -541,33 +543,73 @@ def validate_acp(d, now=None):
     cs = [_acp_session(x, versioned=versioned) for x in sessions]
     if any(x is None for x in cs): return None
     if len({s["id"] for s in cs}) != len(cs): return None
+    for row in cs:
+        # Per-session observation time is the ordering identity; rows
+        # without one (legacy/direct) order at the envelope time.
+        obs = row["observed_at"]
+        if obs is None:
+            row["observed_at"] = ca
+        elif not _qi(obs) or obs > now + 300 or obs < now - 7 * 86400 or obs < ca:
+            return None
+    if cs:
+        ca = min(row["observed_at"] for row in cs)
     return {"source": "REAL-ACP", "collected_at": ca, "as_of": ca, "sessions": cs,
             **({"schema_version": ACP_STATUS_VERSION} if versioned else {}),
             "backend_configured": _acp_configured(),
             "steer_semantics": "queued-next-turn"}
 
 
-def _acp_snapshot_can_replace(incoming):
-    """Compare against the persisted capture time while the hook holds LOCK."""
+def _acp_merge(incoming):
+    """Merge per session by observed_at while the hook holds LOCK.
+
+    Returns the snapshot to persist, or None if no incoming row is
+    provably newer. A delayed batch whose rows cross a newer batch
+    (one session read earlier, another later) updates only the rows
+    it actually observed later; it can never revert a session to an
+    older observation. Equal-time rows keep the stored row, except a
+    versioned row upgrading a legacy row. A strictly newer legacy
+    envelope still replaces the whole snapshot (legacy semantics).
+    Sessions absent from a versioned batch are retained and age the
+    envelope, rather than being silently dropped.
+    """
     try:
         with open(ACP) as f:
             current = json.load(f)
     except (FileNotFoundError, ValueError, RecursionError):
-        return True  # no usable snapshot to protect
+        return incoming  # no usable snapshot to protect
     except OSError:
-        return False  # can't establish order if the file can't be read
-    previous = current.get("collected_at") if isinstance(current, dict) else None
-    if not _qi(previous):
-        return True
-    captured = incoming["collected_at"]
-    if captured != previous:
-        return captured > previous
-    # Timestamps have one-second resolution; an equal-time observation
-    # cannot prove it is newer, so first wins. The only tie that replaces
-    # is a versioned upgrade over a legacy snapshot. A strictly newer
-    # legacy observation still can.
-    return "schema_version" not in current and "schema_version" in incoming
-
+        return None  # can't establish order if the file can't be read
+    if not isinstance(current, dict) or not _qi(current.get("collected_at")) \
+            or not isinstance(current.get("sessions"), list):
+        return incoming
+    if "schema_version" not in incoming:
+        return incoming if incoming["collected_at"] > current["collected_at"] else None
+    stored = {}
+    for row in current["sessions"]:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            obs = row.get("observed_at")
+            stored[row["id"]] = (row, obs if _qi(obs) else current["collected_at"])
+    merged, accepted = [], False
+    for row in incoming["sessions"]:
+        prior = stored.pop(row["id"], None)
+        if prior is None:
+            merged.append(row); accepted = True; continue
+        old_row, old_obs = prior
+        upgrade = "vm_status" not in old_row  # legacy row -> versioned row
+        if row["observed_at"] > old_obs or (row["observed_at"] == old_obs and upgrade):
+            merged.append(row); accepted = True
+        else:
+            merged.append(old_row if _qi(old_row.get("observed_at"))
+                          else dict(old_row, observed_at=old_obs))
+    if not accepted:
+        return None
+    for old_row, old_obs in stored.values():
+        merged.append(old_row if _qi(old_row.get("observed_at"))
+                      else dict(old_row, observed_at=old_obs))
+    out = dict(incoming, sessions=merged)
+    if merged:
+        out["collected_at"] = out["as_of"] = min(r["observed_at"] for r in merged)
+    return out
 
 def acp_projection(now=None):
     now = int(now or time.time())
@@ -1396,10 +1438,9 @@ class H(BaseHTTPRequestHandler):
                 if mb is not None:
                     atomic_write(MAILBOX, mb)
                 if acp is not None:
-                    if _acp_snapshot_can_replace(acp):
+                    acp = _acp_merge(acp)
+                    if acp is not None:
                         atomic_write(ACP, acp)
-                    else:
-                        acp = None
             # Report ignored projections so the caller knows they weren't
             # applied (invalid, or ACP could not replace a newer copy).
             ignored = [n for n, present, val in
