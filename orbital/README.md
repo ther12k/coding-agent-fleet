@@ -50,6 +50,11 @@ curl -s http://127.0.0.1:3020/healthz
 sudo tailscale serve --bg --https=8444 http://127.0.0.1:3020
 ```
 
+## Executor (OFF default)
+Setup config + proof checklist Pi ACP: [`EXECUTOR-SETUP.md`](EXECUTOR-SETUP.md);
+semantics: [`EXECUTOR-CONTRACT.md`](EXECUTOR-CONTRACT.md). Aktivasi/deploy
+bukan bagian merge — executor tetap OFF sampai operator mengaktifkan.
+
 ## Test
 ```bash
 cd orbital && python3 -m unittest test_orbital -v
