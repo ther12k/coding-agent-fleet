@@ -1,0 +1,28 @@
+name: Orbital tests
+on:
+  pull_request:
+    branches: [main, feat/orbital-oracle-ui]
+    paths:
+      - 'orbital/**'
+      - '.github/workflows/orbital-tests.yml'
+  push:
+    branches: [main, feat/orbital-oracle-ui]
+    paths:
+      - 'orbital/**'
+      - '.github/workflows/orbital-tests.yml'
+permissions:
+  contents: read
+concurrency:
+  group: orbital-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  orbital:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # ubuntu-24.04 ships python3; orbital is stdlib-only, no setup/secrets needed
+      - name: Run orbital tests
+        run: python3 -m unittest discover -s orbital -p 'test_*.py' -v
