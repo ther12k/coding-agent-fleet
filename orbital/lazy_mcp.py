@@ -149,10 +149,9 @@ class _Server:
         self.lock.wait_for(lambda: self.state not in ("starting", "stopping"))
 
     @contextlib.contextmanager
-    def transition(self, state):
-        # Keep status readable during slow OS calls. Other lifecycle writers
-        # wait on the condition (or skip this tick) until we commit the result.
-        self.state = state
+    def during_transition(self):
+        # The caller has already reserved starting/stopping under this
+        # condition. Keep status readable while the OS call runs.
         self.lock.release()
         try:
             yield
@@ -205,6 +204,11 @@ class LazyMcpManager:
     def _alive(self, srv):
         return srv.proc is not None and srv.proc.poll() is None
 
+    def _process_state(self, srv, alive):
+        if srv.state == "running" and not alive:
+            return "stopping" if self._group_alive(srv.proc.pid) else "stopped"
+        return srv.state
+
     def ensure_started(self, name):
         """First use spawns; later use reuses. Returns the child process."""
         srv = self._get(name)
@@ -228,35 +232,37 @@ class LazyMcpManager:
         return LazyMcpError(reason, retry_after=delay)
 
     def _ensure_started_locked(self, srv):
-        # Wait for normal transitions, but never queue a retry behind a
-        # failed session's TERM/KILL waits.
-        if srv.pending_retry is None:
-            srv.wait_stable()
-        if srv.pending_retry is not None:
-            raise LazyMcpError("MCP cleanup pending", retry_after=srv.pending_retry)
+        # Join an in-flight start, never queue a replacement behind cleanup.
+        srv.lock.wait_for(lambda: srv.state != "starting")
         if self._closed.is_set():
             raise LazyMcpError("MCP shutting down")
+        state = self._process_state(srv, self._alive(srv))
+        if srv.proc is not None and state in ("failed", "stopping"):
+            raise LazyMcpError("MCP cleanup pending",
+                               retry_after=srv.pending_retry or self._backoff_base)
         now = self._clock()
         if now < srv.backoff_until:
             raise LazyMcpError("MCP in backoff", retry_after=srv.backoff_until - now)
-        if srv.state == "running" and self._alive(srv):
+        if state == "running":
             srv.last_used = now
             return srv.proc
-        if srv.proc is not None:  # leader died or previous cleanup unproven
+        if srv.proc is not None:  # exited leader, no remaining group
             if srv.active or not self._terminate(srv):
                 raise LazyMcpError("MCP cleanup pending", retry_after=self._backoff_base)
+        # Recheck after old-generation cleanup. Only reserve this server's
+        # start under the shutdown fence; close() drains reserved starts and
+        # acquire() checks the fence again before handing out a lease.
+        with self._admission:
+            if self._closed.is_set():
+                raise LazyMcpError("MCP shutting down")
+            srv.state = "starting"
         try:
-            with srv.transition("starting"):
-                # Old-generation cleanup released srv.lock. Serialize the
-                # actual spawn with close(), without blocking status reads.
-                with self._admission:
-                    if self._closed.is_set():
-                        raise LazyMcpError("MCP shutting down")
-                    proc = self._popen(
-                        srv.argv, stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                        env={"PATH": os.environ.get("PATH", os.defpath)},
-                        start_new_session=True)
+            with srv.during_transition():
+                proc = self._popen(
+                    srv.argv, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env={"PATH": os.environ.get("PATH", os.defpath)},
+                    start_new_session=True)
         except (OSError, ValueError) as exc:
             raise self._failure(srv, f"spawn failed: {exc.__class__.__name__}")
         srv.proc = proc
@@ -337,7 +343,8 @@ class LazyMcpManager:
             srv.state = "stopped"
             return True
         srv.session = None
-        with srv.transition("stopping"):
+        srv.state = "stopping"
+        with srv.during_transition():
             gone = self._kill_group(srv.proc)
         if gone:
             srv.proc = None
@@ -439,11 +446,8 @@ class LazyMcpManager:
         for srv in servers:
             with srv.lock:
                 alive = self._alive(srv)
-                state = srv.state
-                if state == "running" and not alive:
-                    state = ("stopping" if self._group_alive(srv.proc.pid)
-                             else "stopped")
-                elif state == "running" and srv.io.locked() and srv.session is None:
+                state = self._process_state(srv, alive)
+                if state == "running" and srv.io.locked() and srv.session is None:
                     state = "starting"  # first stdio handshake still unproven
                 out.append({
                     "name": srv.name,

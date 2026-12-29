@@ -55,8 +55,10 @@ Approve push != merge != deploy.
   menolak lease baru, menunggu lease aktif, lalu menghentikan grup proses.
   Ping gagal langsung mengembalikan 503; `tick()` membersihkan proses
   setelah lease terakhir dilepas. Selama `cleanup_pending`, ping baru
-  ditolak. `retry_after` adalah waktu tunggu minimum setelah pembersihan
-  berhasil. Restart kembali ke `stopped`. Executor tetap OFF.
+  langsung ditolak (503), termasuk saat reap karena idle. `retry_after`
+  adalah saran jeda sebelum mencoba lagi, bukan jaminan proses telah
+  berhenti. Backoff ping gagal baru dihitung setelah pembersihan berhasil.
+  Restart kembali ke `stopped`. Executor tetap OFF.
 - ACP nodes: `GET /api/nodes` (operator/cookie read) — registry read-only
   VM + Oracle + laptop; terdaftar bukan aktivasi, executor tetap OFF.
   Default tiga node tanpa probe remote; override via `ORBITAL_NODES` JSON

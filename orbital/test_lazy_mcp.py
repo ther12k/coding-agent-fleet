@@ -285,6 +285,18 @@ class LazyMcpTests(unittest.TestCase):
         m._ensure_started_locked = paused
         self.assert_close_fences_ping(m, ready, release)
 
+    def test_close_fences_lease_while_admitted_spawn_is_in_flight(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def paused_spawn(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return FakeProc()
+
+        m, _ = manager(popen=paused_spawn)
+        m.register("a", ["srv-a"])
+        self.assert_close_fences_ping(m, entered, release)
+
     def test_parent_exits_child_group_cleaned(self):
         # Real fixture: leader spawns same-group child then exits.
         import os, time

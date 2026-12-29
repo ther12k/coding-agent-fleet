@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from unittest import mock
 
 import lazy_mcp
@@ -194,6 +194,78 @@ class McpHttp(unittest.TestCase):
                 task.result()
                 self.now += 10
         self.assertEqual(self.status()["state"], "stopped")
+
+    def test_paused_spawn_does_not_block_healthy_ping_or_registry_status(self):
+        self.start()
+        self.assertEqual(self.req()[0], 200)
+        pid = self.status()["pid"]
+        self.manager.register("slow", [sys.executable, "-u", "-c", PEER])
+        entered, release, reused = (threading.Event() for _ in range(3))
+        ensure = self.manager._ensure_started_locked
+
+        def slow_spawn(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return subprocess.Popen(*args, **kwargs)
+
+        def observe_reuse(srv):
+            proc = ensure(srv)
+            if srv.name == "local":
+                reused.set()
+            return proc
+
+        self.spawn.side_effect = slow_spawn
+        self.manager._ensure_started_locked = observe_reuse
+        with ThreadPoolExecutor(3) as pool:
+            slow = pool.submit(self.req, body={"name": "slow"})
+            try:
+                self.assertTrue(entered.wait(2))
+                ping = pool.submit(self.req)
+                self.assertTrue(reused.wait(2))
+                status = pool.submit(self.req, "/api/mcp", None)
+                wait((ping, status), timeout=2)
+                self.assertEqual((ping.done(), status.done()), (True, True))
+                self.assertEqual(ping.result()[0], 200)
+                code, body = status.result()
+                self.assertEqual(code, 200)
+                servers = {s["name"]: s for s in body["servers"]}
+                self.assertEqual(servers["local"]["pid"], pid)
+                self.assertEqual(servers["slow"]["state"], "starting")
+                self.assertFalse(slow.done())
+            finally:
+                release.set()
+            self.assertEqual(slow.result()[0], 200)
+        self.assertEqual(self.spawn.call_count, 2)
+
+    def test_idle_cleanup_rejects_ping_before_group_exit(self):
+        self.start("import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + PEER)
+        self.assertEqual(self.req()[0], 200)
+        self.manager._term_grace = 0.2
+        entered, release = threading.Event(), threading.Event()
+        kill = self.manager._kill_group
+
+        def slow_cleanup(proc):
+            entered.set()
+            release.wait(5)
+            return kill(proc)
+
+        self.manager._kill_group = slow_cleanup
+        self.now += 10
+        with ThreadPoolExecutor(2) as pool:
+            reap = pool.submit(self.manager.tick)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(self.status()["cleanup_pending"])
+                code, body = pool.submit(self.req).result(timeout=2)
+                self.assertEqual((code, body["retry_after"]), (503, 1))
+                self.assertFalse(reap.done())
+            finally:
+                release.set()
+            self.assertEqual(reap.result(), ["local"])
+        self.spawn.assert_called_once()
+        self.assertEqual(self.status()["state"], "stopped")
+        self.assertEqual(self.req()[0], 200)  # only a fresh request may restart
+        self.assertEqual(self.spawn.call_count, 2)
 
     def test_bad_response_fails_closed_and_backs_off(self):
         self.start(PEER.replace("reply(ping, {})", "print('private-fixture', flush=True)"))
