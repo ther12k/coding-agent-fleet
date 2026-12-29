@@ -33,6 +33,16 @@ class UnknownMcpServer(LazyMcpError):
     pass
 
 
+class McpCleanupError(LazyMcpError):
+    def __init__(self, names):
+        self.names = tuple(names)
+        super().__init__(f"MCP cleanup unproven for {len(names)} server(s)")
+
+
+def _invalid_constant(value):
+    raise ValueError("non-JSON numeric constant")
+
+
 class _PingSession:
     """One serialized, line-delimited JSON-RPC session per child generation."""
     versions = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -70,7 +80,7 @@ class _PingSession:
                     raise ValueError
                 self.pending.extend(chunk)
             line, _, self.pending = self.pending.partition(b"\n")
-            msg = json.loads(line.decode("utf-8"))
+            msg = json.loads(line.decode("utf-8"), parse_constant=_invalid_constant)
             if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
                 raise ValueError
             if "id" not in msg and isinstance(msg.get("method"), str):
@@ -114,7 +124,8 @@ def _rss_bytes(pid):
 class _Server:
     __slots__ = ("name", "argv", "idle_timeout", "lock", "proc", "state",
                  "started_at", "last_used", "spawn_count", "failures",
-                 "backoff_until", "last_error", "active", "io", "session")
+                 "backoff_until", "pending_retry", "last_error", "active",
+                 "io", "session")
 
     def __init__(self, name, argv, idle_timeout):
         self.name = name
@@ -130,6 +141,7 @@ class _Server:
         self.spawn_count = 0
         self.failures = 0
         self.backoff_until = 0.0
+        self.pending_retry = None
         self.last_error = None
         self.active = 0
 
@@ -164,6 +176,7 @@ class LazyMcpManager:
         self._killpg = killpg
         self._servers = {}
         self._mu = threading.Lock()
+        self._admission = threading.Lock()
         self._closed = threading.Event()
 
     def register(self, name, argv, idle_timeout=300.0):
@@ -206,11 +219,21 @@ class LazyMcpManager:
         srv.last_error = reason
         delay = min(self._backoff_cap,
                     self._backoff_base * (2 ** min(srv.failures - 1, 60)))
-        srv.backoff_until = self._clock() + delay
+        if srv.proc is not None:
+            # The owner, not the HTTP handler, reaps failed sessions. Start
+            # the full retry window only after the old group is proven gone.
+            srv.pending_retry = delay
+        else:
+            srv.backoff_until = self._clock() + delay
         return LazyMcpError(reason, retry_after=delay)
 
     def _ensure_started_locked(self, srv):
-        srv.wait_stable()
+        # Wait for normal transitions, but never queue a retry behind a
+        # failed session's TERM/KILL waits.
+        if srv.pending_retry is None:
+            srv.wait_stable()
+        if srv.pending_retry is not None:
+            raise LazyMcpError("MCP cleanup pending", retry_after=srv.pending_retry)
         if self._closed.is_set():
             raise LazyMcpError("MCP shutting down")
         now = self._clock()
@@ -224,11 +247,16 @@ class LazyMcpManager:
                 raise LazyMcpError("MCP cleanup pending", retry_after=self._backoff_base)
         try:
             with srv.transition("starting"):
-                proc = self._popen(
-                    srv.argv, stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    env={"PATH": os.environ.get("PATH", os.defpath)},
-                    start_new_session=True)
+                # Old-generation cleanup released srv.lock. Serialize the
+                # actual spawn with close(), without blocking status reads.
+                with self._admission:
+                    if self._closed.is_set():
+                        raise LazyMcpError("MCP shutting down")
+                    proc = self._popen(
+                        srv.argv, stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        env={"PATH": os.environ.get("PATH", os.defpath)},
+                        start_new_session=True)
         except (OSError, ValueError) as exc:
             raise self._failure(srv, f"spawn failed: {exc.__class__.__name__}")
         srv.proc = proc
@@ -256,16 +284,16 @@ class LazyMcpManager:
             # no tick can reap between start and reservation.
             with srv.lock:
                 proc = self._ensure_started_locked(srv)
-                srv.active += 1
+                with self._admission:
+                    if self._closed.is_set():
+                        raise LazyMcpError("MCP shutting down")
+                    srv.active += 1
             try:
                 yield proc
             finally:
                 with srv.lock:
                     srv.active -= 1
-                    if not srv.active and srv.state == "failed":
-                        self._terminate(srv)
-                        srv.state = "failed"
-                    elif srv.state == "running" and self._alive(srv):
+                    if srv.state == "running" and self._alive(srv):
                         srv.failures = 0
                         srv.last_used = self._clock()
                     srv.lock.notify_all()
@@ -315,6 +343,10 @@ class LazyMcpManager:
             srv.proc = None
             srv.state = "stopped"
             srv.started_at = None
+            if srv.pending_retry is not None:
+                srv.backoff_until = self._clock() + srv.pending_retry
+                srv.pending_retry = None
+                srv.state = "failed"
             return True
         srv.state = "failed"
         srv.last_error = "cleanup unproven: process group still alive"
@@ -381,17 +413,22 @@ class LazyMcpManager:
 
     def close(self):
         """Fence late HTTP handlers and drain existing leases before teardown."""
-        self._closed.set()
+        with self._admission:
+            self._closed.set()
         self.stop_all()
 
     def stop_all(self):
         with self._mu:
             servers = list(self._servers.values())
+        failed = []
         for srv in servers:
             with srv.lock:
                 srv.lock.wait_for(lambda: not srv.active and
                                   srv.state not in ("starting", "stopping"))
-                self._terminate(srv)
+                if not self._terminate(srv):
+                    failed.append(srv.name)
+        if failed:
+            raise McpCleanupError(failed)
 
     def status(self):
         """Names/state only — argv and env are never projected."""
@@ -419,6 +456,8 @@ class LazyMcpManager:
                                      else None),
                     "idle_timeout": srv.idle_timeout,
                     "rss_bytes": _rss_bytes(srv.proc.pid) if alive else None,
+                    "cleanup_pending": (srv.proc is not None
+                                        and state in ("failed", "stopping")),
                     "backoff_seconds": (round(srv.backoff_until - now, 1)
                                         if now < srv.backoff_until else 0),
                     "last_error": srv.last_error, "active": srv.active,

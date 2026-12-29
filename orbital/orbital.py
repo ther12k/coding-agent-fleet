@@ -2690,6 +2690,8 @@ class Server(ThreadingHTTPServer):
         finally:
             stop.set()
             try:
+                # Let McpCleanupError reach the service owner (nonzero exit)
+                # even when shutdown began with SIGTERM.
                 self.mcp.close()
             finally:
                 if worker:

@@ -53,7 +53,10 @@ Approve push != merge != deploy.
   melindungi handshake dan ping; idle dihitung dari pelepasan lease terakhir
   (default 300 detik, `null` menonaktifkan reap karena idle). Shutdown
   menolak lease baru, menunggu lease aktif, lalu menghentikan grup proses.
-  Restart kembali ke `stopped`. Executor tetap OFF.
+  Ping gagal langsung mengembalikan 503; `tick()` membersihkan proses
+  setelah lease terakhir dilepas. Selama `cleanup_pending`, ping baru
+  ditolak. `retry_after` adalah waktu tunggu minimum setelah pembersihan
+  berhasil. Restart kembali ke `stopped`. Executor tetap OFF.
 - ACP nodes: `GET /api/nodes` (operator/cookie read) — registry read-only
   VM + Oracle + laptop; terdaftar bukan aktivasi, executor tetap OFF.
   Default tiga node tanpa probe remote; override via `ORBITAL_NODES` JSON
@@ -142,7 +145,7 @@ read-only status feed cannot grant them.
 ## Deploy (separate operator approval)
 These are reference commands, not a rollout step for a PR or a local test.
 ```bash
-mkdir -p /opt/orbital && cp orbital.py hub.py pi_adapter.py /opt/orbital/
+mkdir -p /opt/orbital && cp orbital.py hub.py pi_adapter.py lazy_mcp.py /opt/orbital/
 printf 'ORBITAL_HOOK_TOKEN=...\nORBITAL_OPERATOR_TOKEN=...\n' > /opt/orbital/orbital.env
 chmod 600 /opt/orbital/orbital.env
 sudo cp orbital.service /etc/systemd/system/
@@ -151,6 +154,12 @@ curl -s http://127.0.0.1:3020/healthz
 # akses privat tailnet-only (JANGAN Funnel/tunnel publik untuk data nyata):
 sudo tailscale serve --bg --https=8444 http://127.0.0.1:3020
 ```
+
+`KillMode=mixed` sends SIGTERM only to the main process so ORBITAL can
+drain active MCP leases before stopping child groups. If cleanup cannot
+be proven, ORBITAL reports failure and exits nonzero. Unlike `process`,
+`mixed` keeps systemd's final SIGKILL fallback for remaining processes
+when the main process exits or the stop timeout expires.
 
 ## Executor (OFF default)
 Setup config + proof checklist Pi ACP: [`EXECUTOR-SETUP.md`](EXECUTOR-SETUP.md);

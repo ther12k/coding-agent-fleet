@@ -198,6 +198,8 @@ class McpHttp(unittest.TestCase):
     def test_bad_response_fails_closed_and_backs_off(self):
         self.start(PEER.replace("reply(ping, {})", "print('private-fixture', flush=True)"))
         self.assertEqual(self.req()[0], 503)
+        self.assertTrue(self.status()["cleanup_pending"])
+        self.assertEqual(self.manager.tick(), ["local"])
         st = self.status()
         self.assertEqual((st["state"], st["pid"], st["active"]), ("failed", None, 0))
         self.assertEqual(self.req()[0], 503)
@@ -205,9 +207,12 @@ class McpHttp(unittest.TestCase):
         self.now += 1
         self.assertEqual(self.req()[1]["retry_after"], 2)
 
-    def test_oversized_and_mismatched_responses_are_rejected(self):
+    def test_invalid_responses_are_rejected(self):
         for response in ("print('x' * 65537, flush=True)",
-                         "reply({'id': ping['id'] + 1}, {})"):
+                         "reply({'id': ping['id'] + 1}, {})",
+                         "reply(ping, {'value': float('nan')})",
+                         "reply(ping, {'value': float('inf')})",
+                         "reply(ping, {'value': float('-inf')})"):
             with self.subTest(response=response):
                 mgr = lazy_mcp.LazyMcpManager()
                 self.addCleanup(mgr.close)
@@ -215,15 +220,68 @@ class McpHttp(unittest.TestCase):
                                        PEER.replace("reply(ping, {})", response)])
                 with self.assertRaises(lazy_mcp.LazyMcpError):
                     mgr.ping("local")
+                self.assertEqual(mgr.tick(), ["local"])
                 st = mgr.status()["servers"][0]
                 self.assertEqual((st["state"], st["pid"]), ("failed", None))
 
-    def test_silent_child_times_out_and_is_reaped(self):
-        self.start("import time; time.sleep(30)")
-        with self.assertRaises(lazy_mcp.LazyMcpError):
-            self.manager.ping("local", timeout=0.1)
-        self.assertEqual(self.status()["state"], "failed")
-        self.assertIsNone(self.status()["pid"])
+    def test_timeout_returns_before_cleanup_and_backoff_starts_after_reap(self):
+        self.start("import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                   "time.sleep(30)", interval=0.01)
+        self.manager._term_grace = 0.2
+        entered, release, reaped = (threading.Event() for _ in range(3))
+        kill, tick = self.manager._kill_group, self.manager.tick
+
+        def slow_cleanup(proc):
+            entered.set()
+            release.wait(5)
+            return kill(proc)
+
+        def observed():
+            if tick() == ["local"]:
+                reaped.set()
+
+        self.manager._kill_group = slow_cleanup
+        self.manager.tick = observed
+        try:
+            code, body = self.req()
+            self.assertEqual((code, body["retry_after"]), (503, 1))
+            self.assertTrue(entered.wait(2))
+            self.now += 10  # Much longer than the advertised retry delay.
+            self.assertEqual(self.status()["state"], "stopping")
+            self.assertEqual(self.req()[0], 503)
+            self.assertFalse(reaped.is_set())
+        finally:
+            release.set()
+        self.assertTrue(reaped.wait(3))
+        st = self.status()
+        self.assertEqual((st["state"], st["pid"], st["backoff_seconds"]),
+                         ("failed", None, 1))
+        self.assertFalse(st["cleanup_pending"])
+        self.assertEqual(self.req()[1]["retry_after"], 1)
+        self.spawn.assert_called_once()
+
+    def test_http_owner_propagates_unproven_cleanup_after_draining_all(self):
+        mgr = lazy_mcp.LazyMcpManager()
+        self.addCleanup(mgr.close)
+        for name in ("stuck", "other"):
+            mgr.register(name, [sys.executable, "-c", "import time; time.sleep(30)"])
+        stuck = mgr.ensure_started("stuck")
+        other = mgr.ensure_started("other")
+        kill = mgr._kill_group
+
+        with mock.patch.object(orbital, "mcp_registry", return_value=(mgr, None)), \
+                mock.patch.object(orbital.ThreadingHTTPServer, "serve_forever"), \
+                mock.patch.object(mgr, "_kill_group",
+                                  side_effect=lambda p: False if p is stuck else kill(p)), \
+                orbital.make_server(0) as server:
+            with self.assertRaises(lazy_mcp.McpCleanupError) as caught:
+                server.serve_forever()
+        self.assertEqual(caught.exception.names, ("stuck",))
+        self.assertIsNotNone(other.poll())
+        st = mgr.status()["servers"][0]
+        self.assertEqual((st["state"], st["pid"]), ("failed", stuck.pid))
+        mgr.close()  # retained ownership permits a second cleanup attempt
+        self.assertIsNotNone(stuck.poll())
 
     def test_shutdown_drains_active_lease_and_fences_late_handlers(self):
         self.start()

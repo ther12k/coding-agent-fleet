@@ -4,6 +4,7 @@ Pins: mock-only (no network, no writes), secret values never in the
 report, executor ON fails the rehearsal, env-file first-occurrence
 and mode semantics mirror the server.
 """
+import configparser
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +39,14 @@ def check(report, name):
 
 
 class PreflightTest(unittest.TestCase):
+    def test_install_includes_runtime_and_unit_drains_before_group_kill(self):
+        base = Path(__file__).parent
+        readme = (base / "README.md").read_text()
+        self.assertIn("cp " + " ".join(preflight.RUNTIME_FILES) + " /opt/orbital/", readme)
+        unit = configparser.ConfigParser()
+        unit.read(base / "orbital.service")
+        self.assertEqual(unit["Service"]["KillMode"], "mixed")
+
     def run_pf(self, d, env=None, present=None, env_path=None):
         return preflight.run_preflight(
             env or {},

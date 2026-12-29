@@ -1,6 +1,7 @@
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from lazy_mcp import LazyMcpError, LazyMcpManager
 
@@ -236,6 +237,53 @@ class LazyMcpTests(unittest.TestCase):
                 self.fail("reused a child with closed pipes")
         self.assertEqual(len(calls), 1)
         self.assertEqual(m.status()["running"], 0)
+
+    def assert_close_fences_ping(self, m, entered, release):
+        with ThreadPoolExecutor(2) as pool:
+            ping = pool.submit(m.ping, "a")
+            try:
+                self.assertTrue(entered.wait(2))
+                shutdown = pool.submit(m.close)
+                self.assertTrue(m._closed.wait(2))
+            finally:
+                release.set()
+            with self.assertRaisesRegex(LazyMcpError, "shutting down"):
+                ping.result(timeout=2)
+            shutdown.result(timeout=2)
+        st = m.status()["servers"][0]
+        self.assertEqual((st["state"], st["active"], st["spawn_count"]),
+                         ("stopped", 0, 1))
+
+    def test_close_during_dead_generation_cleanup_fences_replacement(self):
+        m, _ = manager()
+        m.register("a", ["srv-a"])
+        old = m.ensure_started("a")
+        old._rc = 1
+        entered, release = threading.Event(), threading.Event()
+
+        def cleanup(proc):
+            self.assertIs(proc, old)
+            entered.set()
+            return release.wait(5)
+
+        m._kill_group = cleanup
+        self.assert_close_fences_ping(m, entered, release)
+
+    def test_close_between_reuse_and_reservation_rejects_lease(self):
+        m, _ = manager()
+        m.register("a", ["srv-a"])
+        m.ensure_started("a")
+        reuse = m._ensure_started_locked
+        ready, release = threading.Event(), threading.Event()
+
+        def paused(srv):
+            proc = reuse(srv)
+            ready.set()
+            release.wait(5)
+            return proc
+
+        m._ensure_started_locked = paused
+        self.assert_close_fences_ping(m, ready, release)
 
     def test_parent_exits_child_group_cleaned(self):
         # Real fixture: leader spawns same-group child then exits.
