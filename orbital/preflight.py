@@ -88,7 +88,7 @@ def _get_orbital():
 NONSECRET_KEYS = ("ORBITAL_EXECUTOR", "ORBITAL_NODES", "ORBITAL_PORT")
 REQUIRED_KEYS = ("ORBITAL_OPERATOR_TOKEN", "ORBITAL_HOOK_TOKEN")
 BOOTSTRAP_KEY = "ORBITAL_BOOTSTRAP_SECRET"
-RUNTIME_FILES = ("orbital.py", "hub.py", "pi_adapter.py")
+RUNTIME_FILES = ("orbital.py", "hub.py", "pi_adapter.py", "lazy_mcp.py")
 _KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
 
 
@@ -313,7 +313,7 @@ def run_preflight(env, present_keys, base=BASE, env_files=None, now=None):
                              "missing runtime files: " + ", ".join(absent)))
     else:
         checks.append(_check("runtime_files", "pass",
-                             "orbital.py + hub.py + pi_adapter.py present"))
+                             " + ".join(RUNTIME_FILES) + " present"))
 
     # None = unset (server default); ""/malformed would crash the
     # server's int(ORBITAL_PORT) at import, so both fail here.

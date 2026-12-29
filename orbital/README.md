@@ -32,18 +32,28 @@ Approve push != merge != deploy.
   neutral/skipped saja = `pending` (bukan pass), pass butuh >=1 SUCCESS exact-head.
 - Skor review hanya dari `scores.json` key `owner/repo#PR@<full-sha>`.
 
-- Lazy MCP: `GET /api/mcp` (operator/cookie read) — registry server MCP
-  lazy-start (borrow T3 Code 0.1.18): register tidak spawn apa pun, proses
-  baru start saat first use, concurrent first use single-flight, idle
-  di-reap oleh `tick()` eksplisit pemilik lifecycle setelah `idle_timeout`
-  (default 300s; GET tidak pernah reap, lease `acquire()` aktif tidak
-  pernah di-reap), spawn gagal backoff
-  eksponensial dengan state jujur. Config opsional `ORBITAL_MCP_SERVERS`
-  JSON `[{"name":"x","argv":["cmd","arg"],"idle_timeout":300}]` di
-  `orbital.env` mode 600; argv tidak pernah diproyeksikan ke UI. Nol proses anak hanya setelah reap
-  berhasil, bukan otomatis. Tray tidak ada (headless systemd); background
-  persistence = unit systemd, restart mengembalikan semua server ke
-  `stopped` lalu lazy-start lagi. Executor tetap OFF, ini bukan aktivasi.
+- Lazy MCP: `GET /api/mcp` (operator/cookie) hanya membaca status
+  `stopped`, `starting`, `running`, `stopping`, `failed`. Registrasi,
+  startup dan GET tidak menjalankan proses anak. GET tidak memicu reap
+  atau memperpanjang waktu idle.
+- `POST /api/mcp/ping` wajib header `X-Orbital-Operator` (bukan cookie).
+  Body hanya `{"name":"x"}`. Pemakaian pertama memulai proses terdaftar
+  dan handshake MCP stdio; ping berikutnya memakai sesi yang sama.
+  Hanya `initialize`, `notifications/initialized` dan `ping`, tanpa
+  pemanggilan tool, adapter atau aktivasi executor. Batas I/O per ping
+  3 detik dan 64 KiB. Nama tidak dikenal: 404; sibuk, backoff, konfigurasi
+  atau ping gagal: 503. Output proses dan argv tidak masuk respons.
+- Config opsional `ORBITAL_MCP_SERVERS` berupa JSON
+  `[{"name":"x","argv":["/path/to/trusted-server"],"idle_timeout":300}]`
+  di `orbital.env` mode 600. Hanya gunakan program lokal tepercaya:
+  ping menjalankan program sebagai user layanan, tanpa shell, dengan
+  `PATH` saja dari environment induk. Ini bukan sandbox. Seluruh registry
+  dinonaktifkan jika ada entri tidak valid.
+- Server HTTP menjalankan `tick()` tiap detik bila ada registrasi. Lease
+  melindungi handshake dan ping; idle dihitung dari pelepasan lease terakhir
+  (default 300 detik, `null` menonaktifkan reap karena idle). Shutdown
+  menolak lease baru, menunggu lease aktif, lalu menghentikan grup proses.
+  Restart kembali ke `stopped`. Executor tetap OFF.
 - ACP nodes: `GET /api/nodes` (operator/cookie read) — registry read-only
   VM + Oracle + laptop; terdaftar bukan aktivasi, executor tetap OFF.
   Default tiga node tanpa probe remote; override via `ORBITAL_NODES` JSON

@@ -225,6 +225,18 @@ class LazyMcpTests(unittest.TestCase):
                 pass
         self.assertEqual(m.status()["servers"][0]["active"], 0)
 
+    def test_unproven_cleanup_stays_failed_and_cannot_reuse_child(self):
+        m, calls = manager(killpg=lambda pid, sig: None, term_grace=0)
+        m.register("a", ["srv-a"])
+        m.ensure_started("a")
+        m.stop("a")
+        self.assertEqual(m.status()["servers"][0]["state"], "failed")
+        with self.assertRaises(LazyMcpError):
+            with m.acquire("a"):
+                self.fail("reused a child with closed pipes")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(m.status()["running"], 0)
+
     def test_parent_exits_child_group_cleaned(self):
         # Real fixture: leader spawns same-group child then exits.
         import os, time
