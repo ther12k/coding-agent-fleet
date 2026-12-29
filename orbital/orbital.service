@@ -7,6 +7,8 @@ After=network-online.target
 User=orbital
 WorkingDirectory=/opt/orbital
 ExecStart=/usr/bin/python3 /opt/orbital/orbital.py
+# TERM only the lease owner; retain systemd's KILL fallback for leftovers.
+KillMode=mixed
 Environment=ORBITAL_PORT=3020
 Restart=on-failure
 RestartSec=5

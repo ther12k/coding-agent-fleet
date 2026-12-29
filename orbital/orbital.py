@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """ORBITAL Console — monitor cockpit + executor hub (OFF unless ORBITAL_EXECUTOR=1). Stdlib only.
 Auth: operator header token or cookie session for read projections;
-decision, mailbox/ACP and hub writes require the operator header token.
+decision, MCP ping, mailbox/ACP and hub writes require the operator header token.
 /hook requires separate Bearer ORBITAL_HOOK_TOKEN. Decisions record-only, bound to the
 server-held fresh approval (full SHA+diff), deduped, atomically persisted."""
 import collections, hashlib, hmac, ipaddress, json, os, re, socket, threading, time, subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, quote
+from lazy_mcp import LazyMcpError, LazyMcpManager, UnknownMcpServer
 PORT = int(os.environ.get("ORBITAL_PORT", "3020"))
 START = time.time()
 EVENTS = collections.deque(maxlen=50)
@@ -924,30 +925,22 @@ def _probe_node(node, connect=None, http_get=None, timeout=2.0):
 _nodes_cache = {"at": 0, "value": None, "last_seen": {}}
 _nodes_lock = threading.Lock()
 
-_lazy_mcp = None
-_lazy_mcp_lock = threading.Lock()
+def mcp_registry(raw):
+    """Server-local, all-or-nothing registration. No child processes here."""
+    mgr = LazyMcpManager()
+    try:
+        entries = json.loads(raw or "[]")
+        if not isinstance(entries, list):
+            raise ValueError
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError
+            mgr.register(entry["name"], entry["argv"], entry.get("idle_timeout", 300))
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return LazyMcpManager(), "ORBITAL_MCP_SERVERS invalid"
+    return mgr, None
 
-def mcp_projection():
-    """Lazy MCP registry status (read-only). Registering spawns nothing;
-    a server starts on first use only. argv/env never projected."""
-    global _lazy_mcp
-    with _lazy_mcp_lock:
-        if _lazy_mcp is None:
-            from lazy_mcp import LazyMcpManager
-            mgr = LazyMcpManager()
-            err = None
-            raw = _env("ORBITAL_MCP_SERVERS")
-            if raw:
-                try:
-                    for entry in json.loads(raw):
-                        mgr.register(entry["name"], entry["argv"],
-                                     entry.get("idle_timeout", 300))
-                except Exception:
-                    err = "ORBITAL_MCP_SERVERS invalid"
-                    mgr = LazyMcpManager()
-            _lazy_mcp = (mgr, err)
-        mgr, err = _lazy_mcp
-    # Read path never reaps; housekeeping is explicit tick() by owner.
+def mcp_projection(mgr, err):
     out = mgr.status()
     out["executor"] = EXECUTOR_STATE
     if err:
@@ -2196,7 +2189,7 @@ class H(BaseHTTPRequestHandler):
         elif path == "/api/mcp":
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
-            self.sendb(200, json.dumps(mcp_projection()))
+            self.sendb(200, json.dumps(mcp_projection(self.server.mcp, self.server.mcp_error)))
         elif path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
@@ -2254,7 +2247,7 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/hook":
             if not _authed((self.headers.get("Authorization") or "").removeprefix("Bearer "), HOOK_TOKEN):
                 return self.sendb(401, '{"error":"unauthorized"}')
-        elif self.path in ("/api/decision", "/api/mailbox/compose", "/api/hub/lease", "/api/hub/heartbeat", "/api/hub/command", "/api/hub/reconcile", "/api/acp/action", "/api/acp/reconcile", "/api/operator/session"):
+        elif self.path in ("/api/mcp/ping", "/api/decision", "/api/mailbox/compose", "/api/hub/lease", "/api/hub/heartbeat", "/api/hub/command", "/api/hub/reconcile", "/api/acp/action", "/api/acp/reconcile", "/api/operator/session"):
             if not self._operator():
                 return self.sendb(401, '{"error":"operator auth required"}')
         elif self.path == "/api/steer" or self.path.startswith("/api/steer/") \
@@ -2277,6 +2270,24 @@ class H(BaseHTTPRequestHandler):
             return self.sendb(400, '{"error":"truncated body"}')
         if auth_form:
             return self._auth_submit(raw, bootstrap)
+        if self.path == "/api/mcp/ping":
+            try:
+                body = json.loads(raw)
+                if (not isinstance(body, dict) or set(body) != {"name"}
+                        or not isinstance(body["name"], str) or not body["name"].strip()):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                return self.sendb(400, '{"error":"expected MCP server name only"}')
+            if self.server.mcp_error:
+                return self.sendb(503, '{"error":"MCP configuration invalid"}')
+            try:
+                self.server.mcp.ping(body["name"])
+            except UnknownMcpServer:
+                return self.sendb(404, '{"error":"unknown MCP server"}')
+            except LazyMcpError as exc:
+                return self.sendb(503, json.dumps({"error": "MCP ping unavailable",
+                                                   "retry_after": exc.retry_after}))
+            return self.sendb(200, json.dumps({"ok": True, "executor": EXECUTOR_STATE}))
         if self.path == "/hook":
             payload = None
             try:
@@ -2657,6 +2668,35 @@ class Server(ThreadingHTTPServer):
     Tailnet-only bind (127.0.0.1) is unchanged."""
     daemon_threads = True
     request_queue_size = 32
+    mcp_tick_interval = 1.0
+
+    def __init__(self, *args, **kwargs):
+        self.mcp, self.mcp_error = mcp_registry(_env("ORBITAL_MCP_SERVERS"))
+        super().__init__(*args, **kwargs)
+
+    def serve_forever(self, poll_interval=0.5):
+        stop = threading.Event()
+
+        def housekeeping():
+            while not stop.wait(self.mcp_tick_interval):
+                self.mcp.tick()
+
+        worker = None
+        if self.mcp.status()["servers"]:
+            worker = threading.Thread(target=housekeeping, name="orbital-mcp", daemon=True)
+            worker.start()
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            stop.set()
+            try:
+                # Let McpCleanupError reach the service owner (nonzero exit)
+                # even when shutdown began with SIGTERM.
+                self.mcp.close()
+            finally:
+                if worker:
+                    worker.join()
+
     def process_request(self, request, client_address):
         if not CONN_SEM.acquire(blocking=False):
             try: request.close()
@@ -2676,4 +2716,11 @@ def make_server(port=PORT):
     return Server(("127.0.0.1", port), H)
 
 if __name__ == "__main__":
-    make_server().serve_forever()
+    import signal
+
+    def terminate(signum, frame):
+        raise SystemExit
+
+    with make_server() as server:
+        signal.signal(signal.SIGTERM, terminate)
+        server.serve_forever()
