@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests: auth, feed validation, stale heads, dedupe, CI semantics, rendering safety."""
 import json, os, sys, tempfile, time, unittest
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["ORBITAL_HOOK_TOKEN"] = "hook-test"
 os.environ["ORBITAL_OPERATOR_TOKEN"] = "op-test"
@@ -60,11 +61,30 @@ class CiSemantics(unittest.TestCase):
         self.assertEqual(collector.ci_status(self.pr("SUCCESS", "IN_PROGRESS"))[0], "running")
 
     def test_malformed_rollup_is_pending_not_exception_or_pass(self):
-        for rollup in ([None], ["SUCCESS"], "SUCCESS", {"conclusion": "SUCCESS"}):
+        for rollup in ([None], ["SUCCESS"], "SUCCESS", {"conclusion": "SUCCESS"}, {}, False, 0, ""):
             with self.subTest(rollup=rollup):
                 status, note = collector.ci_status({"statusCheckRollup": rollup})
                 self.assertEqual(status, "pending")
                 self.assertIn("malformed", note)
+        for rollup in (None, []):
+            with self.subTest(missing=rollup):
+                self.assertEqual(collector.ci_status({"statusCheckRollup": rollup})[0], "offline")
+
+    def test_non_string_first_status_field_cannot_fall_through(self):
+        for row in ({"conclusion": [], "state": "SUCCESS"},
+                    {"conclusion": None, "state": "SUCCESS"},
+                    {"state": {}, "status": "SUCCESS"}):
+            with self.subTest(row=row):
+                status, note = collector.ci_status({"statusCheckRollup": [row]})
+                self.assertEqual(status, "pending")
+                self.assertIn("malformed", note)
+
+    def test_gh_prs_rejects_malformed_rows(self):
+        for payload in ("[null]", "[{}]", '[{"number":"1"}]'):
+            with self.subTest(payload=payload), patch.object(
+                    collector.subprocess, "run", return_value=type("Result", (), {
+                        "returncode": 0, "stdout": payload})()):
+                self.assertIsNone(collector.gh_prs("o/r"))
 
 class HttpAuthDecision(unittest.TestCase):
     @classmethod

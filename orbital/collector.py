@@ -35,7 +35,21 @@ def gh_prs(repo):
         prs = json.loads(r.stdout or "[]")
     except Exception:
         return None
-    return prs if isinstance(prs, list) else None
+    if not isinstance(prs, list):
+        return None
+    required = ("number", "title", "headRefName", "headRefOid", "additions",
+                "deletions", "url")
+    for pr in prs:
+        if not isinstance(pr, dict) or any(key not in pr for key in required):
+            return None
+        if (type(pr["number"]) is not int or
+                any(not isinstance(pr[key], str) for key in
+                    ("title", "headRefName", "headRefOid", "url")) or
+                len(pr["headRefOid"]) != 40 or
+                any(ch not in "0123456789abcdefABCDEF" for ch in pr["headRefOid"]) or
+                any(type(pr[key]) is not int or pr[key] < 0 for key in ("additions", "deletions"))):
+            return None
+    return prs
 
 def _producer_ts(raw, path, now):
     """Snapshot time is the PRODUCER's, never polling time: an old producer
@@ -64,12 +78,21 @@ def _int(v, default=0):
 
 def ci_status(pr):
     """Missing/neutral/skipped checks are never a pass; pass needs >=1 SUCCESS."""
-    checks = pr.get("statusCheckRollup") or []
-    if not checks:
+    checks = pr.get("statusCheckRollup")
+    if checks is None or checks == []:
         return "offline", "CI observed checks: missing — tidak ada checks (bukan pass)"
     if not isinstance(checks, list) or any(not isinstance(c, dict) for c in checks):
         return "pending", "CI observed checks: malformed rollup — bukan pass"
-    states = [str(c.get("conclusion") or c.get("state") or c.get("status") or "").upper() for c in checks]
+    states = []
+    for check in checks:
+        value = None
+        for field in ("conclusion", "state", "status"):
+            if field in check:
+                value = check[field]
+                if not isinstance(value, str):
+                    return "pending", "CI observed checks: malformed check row — bukan pass"
+                break
+        states.append((value or "").upper())
     if any(s in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED") for s in states):
         return "failed", "CI observed checks: gagal"
     if any(s in ("PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "") for s in states):
