@@ -86,10 +86,10 @@ def ci_status(pr):
     if not isinstance(checks, list) or any(not isinstance(c, dict) for c in checks):
         return "pending", "CI observed checks: malformed rollup — bukan pass"
     states = []
-    conclusions = {"SUCCESS", "FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "SKIPPED", "NEUTRAL"}
+    conclusions = {"SUCCESS", "FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "SKIPPED", "NEUTRAL", "STALE", "STARTUP_FAILURE"}
     statuses = {"COMPLETED", "IN_PROGRESS", "QUEUED", "WAITING", "PENDING", "REQUESTED"}
     active_statuses = {"IN_PROGRESS", "QUEUED", "WAITING", "PENDING", "REQUESTED"}
-    context_states = {"SUCCESS", "FAILURE", "PENDING", "ERROR"}
+    context_states = {"SUCCESS", "FAILURE", "PENDING", "ERROR", "EXPECTED"}
     for check in checks:
         present = {}
         for field in ("conclusion", "state", "status"):
@@ -97,9 +97,11 @@ def ci_status(pr):
                 value = check[field]
                 if not isinstance(value, str):
                     return "pending", "CI observed checks: malformed check row — bukan pass"
-                value = value.strip()
-                if value and re.fullmatch(r"[A-Za-z_]+", value, flags=re.ASCII) is None:
+                if not value.isascii():
                     return "pending", "CI observed checks: malformed non-ASCII check value — bukan pass"
+                value = value.strip(" \t\n\r\v\f")
+                if value and re.fullmatch(r"[A-Za-z_]+", value, flags=re.ASCII) is None:
+                    return "pending", "CI observed checks: malformed check value — bukan pass"
                 present[field] = value.upper()
         c, state, status = (present.get(k) for k in ("conclusion", "state", "status"))
         if ((c is not None and c != "" and c not in conclusions) or
@@ -114,7 +116,7 @@ def ci_status(pr):
             return "pending", "CI observed checks: contradictory check row — bukan pass"
         if c not in (None, "") and state is not None:
             agrees = ((c == "SUCCESS" and state == "SUCCESS") or
-                      (c in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED") and state in ("FAILURE", "ERROR")) or
+                      (c in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STALE", "STARTUP_FAILURE") and state in ("FAILURE", "ERROR")) or
                       (c == "CANCELLED" and state in ("FAILURE", "ERROR")))
             if not agrees:
                 return "pending", "CI observed checks: contradictory check row — bukan pass"
@@ -133,9 +135,9 @@ def ci_status(pr):
             states.append("MALFORMED_EMPTY")
     if "MALFORMED_EMPTY" in states:
         return "pending", "CI observed checks: malformed empty check row — bukan pass"
-    if any(s in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED") for s in states):
+    if any(s in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STALE", "STARTUP_FAILURE") for s in states):
         return "failed", "CI observed checks: gagal"
-    if any(s in ("PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "") for s in states):
+    if any(s in ("PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "WAITING", "REQUESTED", "") for s in states):
         return "running", "CI observed checks: berjalan"
     if "SUCCESS" in states and all(s in ("SUCCESS", "NEUTRAL", "SKIPPED") for s in states):
         extra = " (+neutral/skipped)" if any(s in ("NEUTRAL", "SKIPPED") for s in states) else ""

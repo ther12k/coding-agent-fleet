@@ -80,6 +80,7 @@ class CiSemantics(unittest.TestCase):
         rows = [
             ({"conclusion": "SUCCEß"}, "pending"),
             ({"conclusion": "ſUCCESS"}, "pending"),
+            ({"conclusion": "\u00a0SUCCESS\u00a0"}, "pending"),
             ({"conclusion": " success "}, "passed"),
             ({"conclusion": "", "status": "IN_PROGRESS"}, "running"),
             ({"conclusion": "", "status": "QUEUED", "state": "PENDING"}, "running"),
@@ -93,6 +94,19 @@ class CiSemantics(unittest.TestCase):
         rollup = [{"conclusion": "", "status": "IN_PROGRESS"},
                   {"conclusion": "FAILURE", "status": "COMPLETED"}]
         self.assertEqual(collector.ci_status({"statusCheckRollup": rollup})[0], "failed")
+
+    def test_github_enum_failure_precedence(self):
+        # STALE and STARTUP_FAILURE are CheckRun conclusions; EXPECTED is a
+        # StatusContext state. A separate explicit failure must remain visible.
+        for row in ({"conclusion": "STALE", "status": "COMPLETED"},
+                    {"conclusion": "STARTUP_FAILURE", "status": "COMPLETED"},
+                    {"state": "EXPECTED"},
+                    {"status": "WAITING"}):
+            with self.subTest(row=row):
+                rollup = [row, {"conclusion": "FAILURE", "status": "COMPLETED"}]
+                self.assertEqual(collector.ci_status({"statusCheckRollup": rollup})[0], "failed")
+        self.assertEqual(collector.ci_status({"statusCheckRollup": [
+            {"conclusion": "STALE", "status": "COMPLETED"}]})[0], "failed")
 
     def test_malformed_rollup_is_pending_not_exception_or_pass(self):
         for rollup in ([None], ["SUCCESS"], "SUCCESS", {"conclusion": "SUCCESS"}, {}, False, 0, ""):
