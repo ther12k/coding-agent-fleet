@@ -67,6 +67,8 @@ def ci_status(pr):
     checks = pr.get("statusCheckRollup") or []
     if not checks:
         return "offline", "CI observed checks: missing — tidak ada checks (bukan pass)"
+    if not isinstance(checks, list) or any(not isinstance(c, dict) for c in checks):
+        return "pending", "CI observed checks: malformed rollup — bukan pass"
     states = [str(c.get("conclusion") or c.get("state") or c.get("status") or "").upper() for c in checks]
     if any(s in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED") for s in states):
         return "failed", "CI observed checks: gagal"

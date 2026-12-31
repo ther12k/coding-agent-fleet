@@ -59,6 +59,13 @@ class CiSemantics(unittest.TestCase):
         self.assertEqual(collector.ci_status(self.pr("SUCCESS", "FAILURE"))[0], "failed")
         self.assertEqual(collector.ci_status(self.pr("SUCCESS", "IN_PROGRESS"))[0], "running")
 
+    def test_malformed_rollup_is_pending_not_exception_or_pass(self):
+        for rollup in ([None], ["SUCCESS"], "SUCCESS", {"conclusion": "SUCCESS"}):
+            with self.subTest(rollup=rollup):
+                status, note = collector.ci_status({"statusCheckRollup": rollup})
+                self.assertEqual(status, "pending")
+                self.assertIn("malformed", note)
+
 class HttpAuthDecision(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
