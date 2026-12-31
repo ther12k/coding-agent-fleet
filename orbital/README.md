@@ -29,7 +29,8 @@ Approve push != merge != deploy.
   status enum, ukuran terbatas). Feed invalid ditolak 400 dan tidak dilabel fresh;
   feed lama ditandai STALE, feed rusak di disk tampil INVALID/OFFLINE.
 - CI semantics collector: missing checks = `offline` (bukan pass),
-  neutral/skipped saja = `pending` (bukan pass), pass butuh >=1 SUCCESS exact-head.
+  malformed rollup/check rows = `pending` (bukan pass), neutral/skipped saja =
+  `pending` (bukan pass), pass butuh >=1 SUCCESS exact-head.
 - Skor review hanya dari `scores.json` key `owner/repo#PR@<full-sha>`.
 
 - Lazy MCP: `GET /api/mcp` (operator/cookie) hanya membaca status

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests: auth, feed validation, stale heads, dedupe, CI semantics, rendering safety."""
 import json, os, sys, tempfile, time, unittest
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["ORBITAL_HOOK_TOKEN"] = "hook-test"
 os.environ["ORBITAL_OPERATOR_TOKEN"] = "op-test"
@@ -57,7 +58,81 @@ class CiSemantics(unittest.TestCase):
     def test_success_passes_failure_fails(self):
         self.assertEqual(collector.ci_status(self.pr("SUCCESS", "SKIPPED"))[0], "passed")
         self.assertEqual(collector.ci_status(self.pr("SUCCESS", "FAILURE"))[0], "failed")
-        self.assertEqual(collector.ci_status(self.pr("SUCCESS", "IN_PROGRESS"))[0], "running")
+        self.assertEqual(collector.ci_status(self.pr("SUCCESS", "IN_PROGRESS"))[0], "pending")
+
+    def test_all_present_fields_are_validated(self):
+        rows = [
+            ({"conclusion": "SUCCESS", "status": "IN_PROGRESS"}, "pending"),
+            ({"conclusion": "SUCCESS", "state": "FAILURE"}, "pending"),
+            ({"conclusion": "SKIPPED", "status": "QUEUED"}, "pending"),
+            ({"conclusion": "SUCCESS", "status": "COMPLETED"}, "passed"),
+            ({"conclusion": "FAILURE", "status": "COMPLETED"}, "failed"),
+            ({"state": "SUCCESS"}, "passed"),
+            ({"state": "PENDING"}, "running"),
+            ({"conclusion": "SKIPPED", "status": "COMPLETED"}, "pending"),
+            ({"conclusion": "SUCCESS", "status": "MYSTERY"}, "pending"),
+        ]
+        for row, expected in rows:
+            with self.subTest(row=row):
+                self.assertEqual(collector.ci_status({"statusCheckRollup": [row]})[0], expected)
+
+    def test_ascii_enums_and_active_empty_conclusions(self):
+        rows = [
+            ({"conclusion": "SUCCEß"}, "pending"),
+            ({"conclusion": "ſUCCESS"}, "pending"),
+            ({"conclusion": "\u00a0SUCCESS\u00a0"}, "pending"),
+            ({"conclusion": " success "}, "passed"),
+            ({"conclusion": "", "status": "IN_PROGRESS"}, "running"),
+            ({"conclusion": "", "status": "QUEUED", "state": "PENDING"}, "running"),
+            ({"conclusion": "", "status": "COMPLETED"}, "pending"),
+            ({"conclusion": "", "status": "IN_PROGRESS", "state": "FAILURE"}, "pending"),
+            ({}, "pending"),
+        ]
+        for row, expected in rows:
+            with self.subTest(row=row):
+                self.assertEqual(collector.ci_status({"statusCheckRollup": [row]})[0], expected)
+        rollup = [{"conclusion": "", "status": "IN_PROGRESS"},
+                  {"conclusion": "FAILURE", "status": "COMPLETED"}]
+        self.assertEqual(collector.ci_status({"statusCheckRollup": rollup})[0], "failed")
+
+    def test_github_enum_failure_precedence(self):
+        # STALE and STARTUP_FAILURE are CheckRun conclusions; EXPECTED is a
+        # StatusContext state. A separate explicit failure must remain visible.
+        for row in ({"conclusion": "STALE", "status": "COMPLETED"},
+                    {"conclusion": "STARTUP_FAILURE", "status": "COMPLETED"},
+                    {"state": "EXPECTED"},
+                    {"status": "WAITING"}):
+            with self.subTest(row=row):
+                rollup = [row, {"conclusion": "FAILURE", "status": "COMPLETED"}]
+                self.assertEqual(collector.ci_status({"statusCheckRollup": rollup})[0], "failed")
+        self.assertEqual(collector.ci_status({"statusCheckRollup": [
+            {"conclusion": "STALE", "status": "COMPLETED"}]})[0], "failed")
+
+    def test_malformed_rollup_is_pending_not_exception_or_pass(self):
+        for rollup in ([None], ["SUCCESS"], "SUCCESS", {"conclusion": "SUCCESS"}, {}, False, 0, ""):
+            with self.subTest(rollup=rollup):
+                status, note = collector.ci_status({"statusCheckRollup": rollup})
+                self.assertEqual(status, "pending")
+                self.assertIn("malformed", note)
+        for rollup in (None, []):
+            with self.subTest(missing=rollup):
+                self.assertEqual(collector.ci_status({"statusCheckRollup": rollup})[0], "offline")
+
+    def test_non_string_first_status_field_cannot_fall_through(self):
+        for row in ({"conclusion": [], "state": "SUCCESS"},
+                    {"conclusion": None, "state": "SUCCESS"},
+                    {"state": {}, "status": "SUCCESS"}):
+            with self.subTest(row=row):
+                status, note = collector.ci_status({"statusCheckRollup": [row]})
+                self.assertEqual(status, "pending")
+                self.assertIn("malformed", note)
+
+    def test_gh_prs_rejects_malformed_rows(self):
+        for payload in ("[null]", "[{}]", '[{"number":"1"}]', "", "  \n  "):
+            with self.subTest(payload=payload), patch.object(
+                    collector.subprocess, "run", return_value=type("Result", (), {
+                        "returncode": 0, "stdout": payload})()):
+                self.assertIsNone(collector.gh_prs("o/r"))
 
 class HttpAuthDecision(unittest.TestCase):
     @classmethod
