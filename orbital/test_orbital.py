@@ -58,7 +58,23 @@ class CiSemantics(unittest.TestCase):
     def test_success_passes_failure_fails(self):
         self.assertEqual(collector.ci_status(self.pr("SUCCESS", "SKIPPED"))[0], "passed")
         self.assertEqual(collector.ci_status(self.pr("SUCCESS", "FAILURE"))[0], "failed")
-        self.assertEqual(collector.ci_status(self.pr("SUCCESS", "IN_PROGRESS"))[0], "running")
+        self.assertEqual(collector.ci_status(self.pr("SUCCESS", "IN_PROGRESS"))[0], "pending")
+
+    def test_all_present_fields_are_validated(self):
+        rows = [
+            ({"conclusion": "SUCCESS", "status": "IN_PROGRESS"}, "pending"),
+            ({"conclusion": "SUCCESS", "state": "FAILURE"}, "pending"),
+            ({"conclusion": "SKIPPED", "status": "QUEUED"}, "pending"),
+            ({"conclusion": "SUCCESS", "status": "COMPLETED"}, "passed"),
+            ({"conclusion": "FAILURE", "status": "COMPLETED"}, "failed"),
+            ({"state": "SUCCESS"}, "passed"),
+            ({"state": "PENDING"}, "running"),
+            ({"conclusion": "SKIPPED", "status": "COMPLETED"}, "pending"),
+            ({"conclusion": "SUCCESS", "status": "MYSTERY"}, "pending"),
+        ]
+        for row, expected in rows:
+            with self.subTest(row=row):
+                self.assertEqual(collector.ci_status({"statusCheckRollup": [row]})[0], expected)
 
     def test_malformed_rollup_is_pending_not_exception_or_pass(self):
         for rollup in ([None], ["SUCCESS"], "SUCCESS", {"conclusion": "SUCCESS"}, {}, False, 0, ""):
@@ -80,7 +96,7 @@ class CiSemantics(unittest.TestCase):
                 self.assertIn("malformed", note)
 
     def test_gh_prs_rejects_malformed_rows(self):
-        for payload in ("[null]", "[{}]", '[{"number":"1"}]'):
+        for payload in ("[null]", "[{}]", '[{"number":"1"}]', "", "  \n  "):
             with self.subTest(payload=payload), patch.object(
                     collector.subprocess, "run", return_value=type("Result", (), {
                         "returncode": 0, "stdout": payload})()):

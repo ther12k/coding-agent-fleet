@@ -32,7 +32,9 @@ def gh_prs(repo):
                            capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             return None
-        prs = json.loads(r.stdout or "[]")
+        if not isinstance(r.stdout, str) or not r.stdout.strip():
+            return None
+        prs = json.loads(r.stdout)
     except Exception:
         return None
     if not isinstance(prs, list):
@@ -84,15 +86,42 @@ def ci_status(pr):
     if not isinstance(checks, list) or any(not isinstance(c, dict) for c in checks):
         return "pending", "CI observed checks: malformed rollup — bukan pass"
     states = []
+    conclusions = {"SUCCESS", "FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "SKIPPED", "NEUTRAL"}
+    statuses = {"COMPLETED", "IN_PROGRESS", "QUEUED"}
+    context_states = {"SUCCESS", "FAILURE", "PENDING", "ERROR"}
     for check in checks:
-        value = None
+        present = {}
         for field in ("conclusion", "state", "status"):
             if field in check:
                 value = check[field]
                 if not isinstance(value, str):
                     return "pending", "CI observed checks: malformed check row — bukan pass"
-                break
-        states.append((value or "").upper())
+                present[field] = value.upper()
+        c, state, status = (present.get(k) for k in ("conclusion", "state", "status"))
+        if ((c is not None and c not in conclusions) or
+                (state is not None and state not in context_states) or
+                (status is not None and status not in statuses)):
+            return "pending", "CI observed checks: unknown check value — bukan pass"
+        # Validate the entire row, rather than trusting its first populated field.
+        if c is not None and status is not None and status != "COMPLETED":
+            return "pending", "CI observed checks: contradictory check row — bukan pass"
+        if c is not None and state is not None:
+            agrees = ((c == "SUCCESS" and state == "SUCCESS") or
+                      (c in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED") and state in ("FAILURE", "ERROR")) or
+                      (c == "CANCELLED" and state in ("FAILURE", "ERROR")))
+            if not agrees:
+                return "pending", "CI observed checks: contradictory check row — bukan pass"
+        if state is not None and status is not None:
+            if (status == "COMPLETED" and state == "PENDING") or (status != "COMPLETED" and state != "PENDING"):
+                return "pending", "CI observed checks: contradictory check row — bukan pass"
+        if c is not None:
+            states.append(c)
+        elif state is not None:
+            states.append(state)
+        elif status is not None:
+            states.append(status)
+        else:
+            states.append("")
     if any(s in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED") for s in states):
         return "failed", "CI observed checks: gagal"
     if any(s in ("PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "") for s in states):
