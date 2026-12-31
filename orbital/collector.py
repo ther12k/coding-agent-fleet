@@ -87,7 +87,8 @@ def ci_status(pr):
         return "pending", "CI observed checks: malformed rollup — bukan pass"
     states = []
     conclusions = {"SUCCESS", "FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "SKIPPED", "NEUTRAL"}
-    statuses = {"COMPLETED", "IN_PROGRESS", "QUEUED"}
+    statuses = {"COMPLETED", "IN_PROGRESS", "QUEUED", "WAITING", "PENDING", "REQUESTED"}
+    active_statuses = {"IN_PROGRESS", "QUEUED", "WAITING", "PENDING", "REQUESTED"}
     context_states = {"SUCCESS", "FAILURE", "PENDING", "ERROR"}
     for check in checks:
         present = {}
@@ -96,16 +97,22 @@ def ci_status(pr):
                 value = check[field]
                 if not isinstance(value, str):
                     return "pending", "CI observed checks: malformed check row — bukan pass"
+                value = value.strip()
+                if value and re.fullmatch(r"[A-Za-z_]+", value, flags=re.ASCII) is None:
+                    return "pending", "CI observed checks: malformed non-ASCII check value — bukan pass"
                 present[field] = value.upper()
         c, state, status = (present.get(k) for k in ("conclusion", "state", "status"))
-        if ((c is not None and c not in conclusions) or
-                (state is not None and state not in context_states) or
-                (status is not None and status not in statuses)):
+        if ((c is not None and c != "" and c not in conclusions) or
+                (state is not None and (state == "" or state not in context_states)) or
+                (status is not None and (status == "" or status not in statuses))):
             return "pending", "CI observed checks: unknown check value — bukan pass"
+        # Empty conclusions are emitted for active CheckRuns, but never for completed runs.
+        if c == "" and (status not in active_statuses or state not in (None, "PENDING")):
+            return "pending", "CI observed checks: malformed empty conclusion — bukan pass"
         # Validate the entire row, rather than trusting its first populated field.
-        if c is not None and status is not None and status != "COMPLETED":
+        if c not in (None, "") and status is not None and status != "COMPLETED":
             return "pending", "CI observed checks: contradictory check row — bukan pass"
-        if c is not None and state is not None:
+        if c not in (None, "") and state is not None:
             agrees = ((c == "SUCCESS" and state == "SUCCESS") or
                       (c in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED") and state in ("FAILURE", "ERROR")) or
                       (c == "CANCELLED" and state in ("FAILURE", "ERROR")))
@@ -114,14 +121,18 @@ def ci_status(pr):
         if state is not None and status is not None:
             if (status == "COMPLETED" and state == "PENDING") or (status != "COMPLETED" and state != "PENDING"):
                 return "pending", "CI observed checks: contradictory check row — bukan pass"
-        if c is not None:
+        if c == "":
+            states.append(status)
+        elif c is not None:
             states.append(c)
         elif state is not None:
             states.append(state)
         elif status is not None:
             states.append(status)
         else:
-            states.append("")
+            states.append("MALFORMED_EMPTY")
+    if "MALFORMED_EMPTY" in states:
+        return "pending", "CI observed checks: malformed empty check row — bukan pass"
     if any(s in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED") for s in states):
         return "failed", "CI observed checks: gagal"
     if any(s in ("PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "") for s in states):

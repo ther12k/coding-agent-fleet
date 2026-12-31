@@ -76,6 +76,24 @@ class CiSemantics(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertEqual(collector.ci_status({"statusCheckRollup": [row]})[0], expected)
 
+    def test_ascii_enums_and_active_empty_conclusions(self):
+        rows = [
+            ({"conclusion": "SUCCEß"}, "pending"),
+            ({"conclusion": "ſUCCESS"}, "pending"),
+            ({"conclusion": " success "}, "passed"),
+            ({"conclusion": "", "status": "IN_PROGRESS"}, "running"),
+            ({"conclusion": "", "status": "QUEUED", "state": "PENDING"}, "running"),
+            ({"conclusion": "", "status": "COMPLETED"}, "pending"),
+            ({"conclusion": "", "status": "IN_PROGRESS", "state": "FAILURE"}, "pending"),
+            ({}, "pending"),
+        ]
+        for row, expected in rows:
+            with self.subTest(row=row):
+                self.assertEqual(collector.ci_status({"statusCheckRollup": [row]})[0], expected)
+        rollup = [{"conclusion": "", "status": "IN_PROGRESS"},
+                  {"conclusion": "FAILURE", "status": "COMPLETED"}]
+        self.assertEqual(collector.ci_status({"statusCheckRollup": rollup})[0], "failed")
+
     def test_malformed_rollup_is_pending_not_exception_or_pass(self):
         for rollup in ([None], ["SUCCESS"], "SUCCESS", {"conclusion": "SUCCESS"}, {}, False, 0, ""):
             with self.subTest(rollup=rollup):
